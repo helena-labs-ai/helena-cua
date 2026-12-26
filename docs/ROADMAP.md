@@ -31,9 +31,11 @@ model calls, tokens, time the user's mouse is taken, confirmations asked.
 
 ## Phase 2 — hands (`hc-hands`)
 - [ ] UIA actions (invoke, focus, value)
-- [ ] `SendInput`: click, Unicode typing, shortcuts, drag
+- [x] `SendInput`: Unicode typing char by char with read-back, shortcuts (`hc-hands`)
+- [ ] `SendInput`: click, drag
 - [x] Typed-text check: re-read the field, detect no-effect and garbled typing (`hc_uia::check_typed`)
-- [ ] Effect check after each gesture: Confirmed / Partial / Unverifiable / SuspectedNoop / Refused
+- [x] Effect check after each gesture: Confirmed / Partial / Unverifiable / SuspectedNoop / Refused (typing, keys)
+- [x] T2 replayed by script: 3/3 pass, ~3.6 s → [results](results/2026-12-26-phase2-t2-notepad.md)
 - [ ] Type file names with the keyboard (a `set_value` name was ignored by a save dialog)
 - **Exit:** T1–T3 replayed by script, no model, 5/5, zero false "Confirmed".
 

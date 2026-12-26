@@ -29,6 +29,31 @@ impl Uia {
         unsafe { self.auto.GetFocusedElement().ok().map(|e| describe(&e)) }
     }
 
+    /// Focused element plus the title of its nearest Window ancestor (the dialog it sits in).
+    /// Walks up the tree only: nothing else in the window is read, so it stays fast and does
+    /// not pick up file lists or other content of the dialog.
+    pub fn focus_context(&self) -> Option<(Element, Option<String>)> {
+        unsafe {
+            let f = self.auto.GetFocusedElement().ok()?;
+            let walker = self.auto.ControlViewWalker().ok()?;
+            let mut cur = f.clone();
+            let mut dialog = None;
+            for _ in 0..40 {
+                match walker.GetParentElement(&cur) {
+                    Ok(p) => {
+                        if p.CurrentControlType().map(|c| c.0).unwrap_or(0) == 50032 {
+                            dialog = Some(s(p.CurrentName()));
+                            break;
+                        }
+                        cur = p;
+                    }
+                    Err(_) => break,
+                }
+            }
+            Some((describe(&f), dialog))
+        }
+    }
+
     /// Text fields (Edit, Document) of the first visible top-level window whose title contains
     /// `title_part`. Works on a background window: nothing is focused or clicked.
     pub fn fields_of_window(&self, title_part: &str) -> Option<(String, Vec<Element>)> {

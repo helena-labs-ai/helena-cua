@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "hc-hands"
+version = "0.1.0"
+dependencies = [
+ "hc-uia",
+ "windows",
+]
+
+[[package]]
 name = "hc-probe-dirty-rects"
 version = "0.1.0"
 dependencies = [

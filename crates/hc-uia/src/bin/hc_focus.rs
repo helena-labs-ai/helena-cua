@@ -2,6 +2,7 @@
 //!
 //!   hc_focus focus              element with the keyboard focus + verdicts for Enter and Space
 //!   hc_focus fields <title>     text fields of a (background) window and their values
+//!   hc_focus context            focused element + its dialog, walking up the tree only
 //!   hc_focus watch <seconds>    focus every 250 ms, one line per change
 
 #[cfg(windows)]
@@ -48,6 +49,21 @@ fn main() {
                         list.join(",")
                     );
                 }
+            }
+        }
+        Some("context") => {
+            let t = Instant::now();
+            let c = uia.focus_context();
+            let us = t.elapsed().as_micros();
+            match c {
+                None => println!("{{\"focus\":null,\"read_us\":{}}}", us),
+                Some((e, d)) => println!(
+                    "{{\"focus\":{},\"dialog\":{},\"read_us\":{},\"enter\":\"{}\"}}",
+                    e.to_json(),
+                    d.map(|x| json_str(&x)).unwrap_or_else(|| "null".into()),
+                    us,
+                    decide(Key::Enter, Some(&e)).kind()
+                ),
             }
         }
         Some("watch") => {

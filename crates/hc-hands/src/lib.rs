@@ -7,7 +7,10 @@
 pub use hc_uia::TypeCheck;
 
 #[cfg(windows)]
+pub mod mouse;
+#[cfg(windows)]
 pub mod shell;
+pub mod sun;
 #[cfg(windows)]
 pub mod win;
 

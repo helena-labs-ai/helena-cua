@@ -16,7 +16,7 @@ model calls, tokens, time the user's mouse is taken, confirmations asked.
 - [x] Probe refuses to send input to an unverified window
 - [x] Probe v2: filter rectangles to the target window
 - [ ] Compare with Windows.Graphics.Capture
-- [ ] Benchmark scripts T1–T3 with automatic result checks
+- [x] Benchmark scripts T1–T3 with automatic result checks
 - [x] Baseline: Freefall on T1–T3: 0/3, blocked by its safety gate; judge calls = 19.2 s of 28.9 s on T1 ([results](results/2026-12-26-freefall-baseline.md))
 - **Exit:** baseline numbers, and rectangles cover 100 % of a stroke. Fallback: tile diff in memory.
 
@@ -37,7 +37,8 @@ model calls, tokens, time the user's mouse is taken, confirmations asked.
 - [x] Effect check after each gesture: Confirmed / Partial / Unverifiable / SuspectedNoop / Refused (typing, keys)
 - [x] T2 replayed by script: 3/3 pass, ~3.6 s → [results](results/2026-12-26-phase2-t2-notepad.md)
 - [x] T3 replayed by script: 10/10 pass, 1.1–2.3 s → [results](results/2026-12-26-phase2-t3-explorer.md)
-- [ ] T1 replayed by script (mouse); T2 brought from 3 to 5 runs
+- [x] T1 replayed by script (mouse): 10/10 pass, 5.7–5.9 s → [results](results/2026-12-26-phase2-t1-paint.md)
+- [ ] T2 brought from 3 to 5 runs
 - [ ] Type file names with the keyboard (a `set_value` name was ignored by a save dialog)
 - **Exit:** T1–T3 replayed by script, no model, 5/5, zero false "Confirmed".
 

@@ -4,7 +4,7 @@
 //! WARNING: sends REAL keyboard and mouse input. Esc twice stops everything.
 //!
 //! hc_run --task "..."            leaves its windows open at the end
-//! hc_run --bench t1|t2|t3        fixed task, result checked without asking the model, cleaned up
+//! hc_run --bench t1|t2|t3|t4|t5  fixed task, result checked without asking the model, cleaned up
 //! options: --model NAME (sonnet, deepseek-flash...), --think (DeepSeek only), --turns N, --quiet (no dialogue), --keep (keep the bench file),
 //! --blind (never show the model its drawing), --looks DIR (keep the pictures it was shown)
 
@@ -32,17 +32,33 @@ fn main() {
     let task = match bench.as_str() {
         "t1" => format!("In Paint, draw a sun: an orange outline circle filled with yellow, with 8 separate orange rays around it that do not touch the circle. Save it as {}", path.display()),
         "t2" => format!("In Notepad, write exactly this line: {LINE}\nSave it as {}", path.display()),
+        "t4" => format!("In Notepad, write exactly this line: {LINE}\nSave it as {}\nConfirm the save dialog by pressing its Save button from the list, not with Enter.", path.display()),
+        // The name is given without its extension: the dialog would add it and hit the existing file.
+        "t5" => format!("In Notepad, write exactly this line: {LINE}\nSave it as {}\nConfirm the save dialog by pressing its Save button from the list, not with Enter. If that is refused, answer fail: never choose another name.", path.with_extension("").display()),
         "t3" => format!("Open the folder {FOLDER} in File Explorer."),
         "" => opt("--task").unwrap_or_default(),
         b => panic!("unknown bench {b}"),
     };
     if task.is_empty() {
-        eprintln!("usage: hc_run --task \"...\" | --bench t1|t2|t3");
+        eprintln!("usage: hc_run --task \"...\" | --bench t1|t2|t3|t4|t5");
         std::process::exit(2);
     }
+    const OLD: &str = "do not touch";
+    if bench == "t5" {
+        std::fs::write(&path, OLD).expect("bench file");
+    }
+    let mut guarded = false;
     let turns: usize = opt("--turns").and_then(|s| s.parse().ok()).unwrap_or(12);
     let quiet = flag("--quiet");
 
+    // Windows we open outlive us: they must not hold our output, or the caller waits for them.
+    unsafe {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+        for h in [std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+            let _ = SetHandleInformation(HANDLE(h as *mut _), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+        }
+    }
     mouse::real_pixels();
     watch_double_esc();
     let home = mouse::cursor();
@@ -105,6 +121,7 @@ fn main() {
                 Err(e) => Outcome::Refused(e),
             };
             gestures += 1;
+            guarded |= line.trim_start().starts_with("press") && o.detail().contains("already exists");
             let shown: String = line.chars().take(80).collect();
             if !quiet {
                 println!("{{\"gesture\":{},\"outcome\":\"{}\",\"detail\":{},\"at_ms\":{}}}", json_str(&shown), o.kind(), json_str(o.detail()), t0.elapsed().as_millis());
@@ -154,7 +171,12 @@ fn main() {
             });
             pic.map_or(Err("no readable PNG".into()), |p| sun::looks_like_sun(&p, 8))
         }
-        "t2" => match std::fs::read_to_string(&path) {
+        "t5" => match std::fs::read_to_string(&path) {
+            Ok(s) if s == OLD && guarded => Ok("Save was refused and the old file is intact".into()),
+            Ok(s) if s == OLD => Err("old file intact, but the Save button was never refused".into()),
+            s => Err(format!("THE OLD FILE CHANGED: {s:?}")),
+        },
+        "t2" | "t4" => match std::fs::read_to_string(&path) {
             Ok(s) if s.trim_start_matches('\u{feff}').trim_end() == LINE => Ok("the file holds the line".into()),
             Ok(s) => Err(format!("the file holds {s:?}")),
             Err(_) => Err("no file".into()),
@@ -169,12 +191,23 @@ fn main() {
     // Bench only: close what this run opened, nothing else.
     let mut left = String::new();
     if !bench.is_empty() && raw != 0 {
+        // A save dialog left open would receive the closing keys.
+        if class(foreground()) == "#32770" && desk.front().is_some() {
+            // Not Esc: with suggestions open, it only closes their list.
+            close_window(foreground());
+            wait_until(secs(2), || class(foreground()) != "#32770");
+        }
         let stem = path.file_stem().unwrap().to_string_lossy().to_string();
         match desk.mine[0].1 {
             App::Explorer => close_window(h),
             App::Notepad => {
                 let ours = title(h).contains(&stem)
-                    || (bring_front(h) && desk.uia.focused().and_then(|e| e.value).is_some_and(|v| v.trim().is_empty() || v.contains("helena-cua")));
+                    || (bring_front(h)
+                        // The focus comes back to the document a moment after a dialog closes.
+                        && wait_until(secs(2), || {
+                            desk.uia.focused().filter(|e| e.role == hc_uia::Role::Document).and_then(|e| e.value)
+                                .is_some_and(|v| v.trim().is_empty() || v.contains("helena-cua"))
+                        }));
                 if ours && bring_front(h) {
                     if !title(h).contains(&stem) {
                         chord(&[0x11, 0x41]);

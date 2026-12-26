@@ -1,7 +1,7 @@
 //! Windows half, hands: each gesture passes the guard, is sent, then its effect is read back.
 
 use crate::desk::{class, now, paints, short, Desk, OWN_ESC};
-use crate::{diff, is_fill_tool, may_enter, may_press, Action, App, Place};
+use crate::{diff, is_fill_tool, is_save_button, may_enter, may_press, may_save, Action, App, Place};
 use hc_hands::{mouse, parse_chord, shell, win::*, Outcome};
 use hc_uia::{check_typed, decide, win::{describe, find_window}, Element, Key, Role, TypeCheck, Verdict};
 use std::path::Path;
@@ -139,12 +139,18 @@ impl Desk {
         };
         match k {
             "enter" => {
-                let r = may_enter(focus.as_ref(), place, |v| Path::new(v).is_dir(), |v| Path::new(v).exists());
+                let name = if place == Place::Dialog { self.file_name(h) } else { None };
+                let r = may_enter(focus.as_ref(), place, name.as_deref(), |v| Path::new(v).is_dir(), |v| Path::new(v).exists());
                 if let Err(why) = r {
                     return Outcome::Refused(why);
                 }
             }
             "space" => match decide(Key::Space, focus.as_ref()) {
+                Verdict::Allow(_) if place == Place::Dialog && focus.as_ref().is_some_and(is_save_button) => {
+                    if let Err(why) = may_save(self.file_name(h).as_deref(), |v| Path::new(v).exists()) {
+                        return Outcome::Refused(why);
+                    }
+                }
                 Verdict::Allow(_) => {}
                 v => return Outcome::Refused(format!("needs a person: {}", v.reason())),
             },
@@ -179,6 +185,20 @@ impl Desk {
             Outcome::SuspectedNoop(format!("nothing changed: {what}"))
         } else {
             Outcome::Unverifiable("sent, no visible change".into())
+        }
+    }
+
+    /// The file-name field of a file dialog, read again right before confirming.
+    fn file_name(&self, h: HWND) -> Option<String> {
+        unsafe {
+            let auto = &self.uia.auto;
+            let all = auto.ElementFromHandle(h).ok()?
+                .FindAll(TreeScope_Descendants, &auto.CreateTrueCondition().ok()?).ok()?;
+            (0..all.Length().ok()?)
+                .filter_map(|i| all.GetElement(i).ok())
+                .filter(|e| e.CurrentControlType().is_ok_and(|c| c == UIA_EditControlTypeId))
+                .find(|e| e.CurrentAutomationId().is_ok_and(|s| s.to_string() == "1001"))
+                .and_then(|e| describe(&e).value)
         }
     }
 
@@ -267,8 +287,14 @@ impl Desk {
         let Some(node) = nodes.iter().find(|x| x.key == key) else {
             return Outcome::Refused(format!("#{n} is not in the front window any more"));
         };
-        if let Err(why) = may_press(&describe(&node.el)) {
+        let el = describe(&node.el);
+        if let Err(why) = may_press(&el) {
             return Outcome::Refused(why);
+        }
+        if class(h) == "#32770" && is_save_button(&el) {
+            if let Err(why) = may_save(self.file_name(h).as_deref(), |v| Path::new(v).exists()) {
+                return Outcome::Refused(why);
+            }
         }
         let old: Vec<String> = nodes.iter().map(|x| x.line.clone()).collect();
         if !activate(&node.el) {

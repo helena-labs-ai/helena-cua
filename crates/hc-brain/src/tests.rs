@@ -47,12 +47,39 @@ fn enter_never_runs_or_overwrites() {
     let prog = el("Barre d'adresse", Role::Edit, "cmd /c del x");
     let file = el("Nom du fichier :", Role::Edit, "C:\\a.txt");
     let dir = |p: &str| p == "C:\\Windows";
-    assert!(may_enter(Some(&addr), Place::Explorer, dir, |_| false).is_ok());
-    assert!(may_enter(Some(&prog), Place::Explorer, dir, |_| false).is_err());
-    assert!(may_enter(Some(&file), Place::Dialog, dir, |_| false).is_ok());
-    assert!(may_enter(Some(&file), Place::Dialog, dir, |_| true).is_err());
-    assert!(may_enter(Some(&el("Oui", Role::Button, "")), Place::Dialog, dir, |_| false).is_err());
-    assert!(may_enter(None, Place::Other, dir, |_| false).is_err());
+    assert!(may_enter(Some(&addr), Place::Explorer, None, dir, |_| false).is_ok());
+    assert!(may_enter(Some(&prog), Place::Explorer, None, dir, |_| false).is_err());
+    assert!(may_enter(Some(&file), Place::Dialog, file.value.as_deref(), dir, |_| false).is_ok());
+    assert!(may_enter(Some(&file), Place::Dialog, file.value.as_deref(), dir, |_| true).is_err());
+    assert!(may_enter(Some(&el("Oui", Role::Button, "")), Place::Dialog, Some("C:\\a.txt"), dir, |_| false).is_err());
+    assert!(may_enter(None, Place::Other, None, dir, |_| false).is_err());
+}
+
+#[test]
+fn saving_never_overwrites() {
+    let there = |p: &str| p == r"C:\a\note.txt" || p == r"\\nas\x\sun.png";
+    assert!(may_save(Some(r"C:\a\new.txt"), there).is_ok());
+    assert!(may_save(Some(r"C:\a\note.txt"), there).is_err());
+    // The dialog adds the extension itself.
+    assert!(may_save(Some(r"C:\a\note"), there).is_err());
+    assert!(may_save(Some(r"\\nas\x\sun"), there).is_err());
+    // Not checkable: refused even when nothing is there.
+    for n in ["note.txt", r"a\note.txt", "C:note.txt", r"%TEMP%\note.txt", "\"C:\\a\\new.txt\"", "", "  ", "C:\\"] {
+        assert!(may_save(Some(n), |_| false).is_err(), "{n:?}");
+    }
+    assert!(may_save(None, |_| false).is_err());
+}
+
+#[test]
+fn save_button_is_recognised() {
+    let mut ok = el("Speichern", Role::Button, "");
+    assert!(!is_save_button(&ok));
+    ok.automation_id = "1".into();
+    assert!(is_save_button(&ok));
+    assert!(is_save_button(&el("Enregistrer", Role::Button, "")));
+    assert!(!is_save_button(&el("Annuler", Role::Button, "")));
+    ok.name = "Ouvrir".into();
+    assert!(!is_save_button(&ok));
 }
 
 #[test]

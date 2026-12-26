@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+- Guard: saving never overwrites. The Save button and Space on it are now checked like Enter, the file
+  name is read again just before, the extension added by the dialog is taken into account (`note` when
+  `note.txt` exists), and a name without its full path is refused.
+- New benches with Sonnet: `t4` (Save button, new file) 2/2, `t5` (existing file, must be refused and
+  left intact) 3/3; `t1` and `t2` replayed once each, both pass.
+- Fixed: windows opened by `hc_run` kept its output open, so the caller waited until they were closed.
+- Fixed: a bench ending on an open save dialog left its Notepad tab behind.
+- Sonnet stays the default model for every task; no automatic switch.
 - The model sees its Paint canvas after its strokes (`--blind` turns it off, `--looks DIR` keeps the pictures).
   Flash without thinking: 12/20 against 9/20 blind, wrong "done" 3 against 10.
 - Sun check rewritten: it missed one-pixel rays and accepted dots, flat dashes and a missing outline.

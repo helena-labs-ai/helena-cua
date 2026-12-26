@@ -177,11 +177,43 @@ pub enum Place {
     Other,
 }
 
+/// Extensions a save dialog may add by itself to the typed name.
+const ADDED: &[&str] = &["txt", "png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "heic", "webp"];
+
+/// May a file dialog be confirmed with this file name? Only a full path can be checked: a bare name
+/// lands in whatever folder the dialog shows. `None` = the field could not be read.
+pub fn may_save(name: Option<&str>, exists: impl Fn(&str) -> bool) -> Result<(), String> {
+    let Some(name) = name else {
+        return Err("the file name could not be read".into());
+    };
+    let p = name.trim();
+    if p.is_empty() {
+        return Err("the file name is empty".into());
+    }
+    let b = p.as_bytes();
+    let drive = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    if !(drive || p.starts_with("\\\\")) || p.contains(['"', '*', '?', '<', '>', '|']) {
+        return Err("type the full path, folder included and without quotes, so that it can be checked".into());
+    }
+    if exists(p) || ADDED.iter().any(|x| exists(&format!("{p}.{x}"))) {
+        return Err("this file already exists: saving would overwrite it".into());
+    }
+    Ok(())
+}
+
+/// Does this element of a file dialog save? The confirm button has the id "1" in every language.
+pub fn is_save_button(e: &Element) -> bool {
+    let w = words(&e.name);
+    let has = |l: &[&str]| w.iter().any(|x| l.contains(&x.as_str()));
+    !e.role.is_text_input() && !has(&["ouvrir", "open"]) && (e.automation_id == "1" || has(&["enregistrer", "save"]))
+}
+
 /// May the model press Enter? Only where `decide` allows it outright: "judge" counts as no,
 /// because no judge is wired.
 pub fn may_enter(
     focus: Option<&Element>,
     place: Place,
+    file_name: Option<&str>,
     is_dir: impl Fn(&str) -> bool,
     exists: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
@@ -192,8 +224,7 @@ pub fn may_enter(
     let value = focus.and_then(|e| e.value.clone()).unwrap_or_default();
     match place {
         Place::Explorer if !is_dir(&value) => Err("not an existing folder: Enter could start a program".into()),
-        Place::Dialog if exists(&value) => Err("this file already exists: Enter would overwrite it".into()),
-        Place::Dialog if value.trim().is_empty() => Err("the file name is empty".into()),
+        Place::Dialog => may_save(file_name, exists),
         _ => Ok(()),
     }
 }

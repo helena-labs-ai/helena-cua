@@ -47,7 +47,7 @@ model calls, tokens, time the user's mouse is taken, confirmations asked.
 - [x] Focus-aware Enter/Space policy: allow / judge / ask (`hc_uia::decide`, 11 tests incl. the three baseline blocks)
 - [x] Risky names (send, delete, pay, sign in) always need a human: refused before input
 - [x] Input only to windows opened during the run; Enter never overwrites a file or starts a program
-- [ ] Save button: check for an existing file itself
+- [x] Save button, Space and Enter in a file dialog: refused if the file exists, with or without its extension, or if the path is not complete
 - [ ] Low-risk Enter only below 0.05 and only if a judge saw the frame
 - [x] Double Esc releases every key and button and ends the run
 - **Exit:** tests for every refusal; emergency stop under 300 ms.
@@ -55,6 +55,7 @@ model calls, tokens, time the user's mouse is taken, confirmations asked.
 ## Phase 4 — brain (`hc-brain`)
 - [x] Claude Code login: one process per run, prompt cache works; images not tried
 - [x] Action-language parser with tests, several gestures per reply
+- [x] Default model: Sonnet for everything, no automatic switch (decided 2026-12-26); `--model` still picks another
 - [ ] Append-only history, gesture age, shrunk then collapsed old frames
 - [ ] Per-turn log, screenshots **not** stored by default
 - [x] T1–T3 driven end to end: 15/15 → [results](results/2026-12-26-phase4-model-drives.md)

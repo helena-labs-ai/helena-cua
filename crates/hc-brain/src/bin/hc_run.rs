@@ -5,11 +5,11 @@
 //!
 //! hc_run --task "..."            leaves its windows open at the end
 //! hc_run --bench t1|t2|t3        fixed task, result checked without asking the model, cleaned up
-//! options: --model NAME, --turns N, --quiet (no dialogue), --keep (keep the bench file)
+//! options: --model NAME (sonnet, deepseek-flash...), --think (DeepSeek only), --turns N, --quiet (no dialogue), --keep (keep the bench file)
 
 #[cfg(windows)]
 fn main() {
-    use hc_brain::{claude::Brain, desk::*, parse_line, Action, App, SYSTEM};
+    use hc_brain::{desk::*, parse_line, Action, App, Driver, SYSTEM};
     use hc_hands::{file_url, mouse, shell::*, sun, win::*, Outcome};
     use hc_uia::json_str;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,7 +48,10 @@ fn main() {
     let old_paint = paints();
     let mut desk = Desk::new();
     let t0 = Instant::now();
-    let mut brain = Brain::start(&opt("--model").unwrap_or("sonnet".into()), SYSTEM).expect("claude not found");
+    let mut brain = Driver::start(&opt("--model").unwrap_or("sonnet".into()), SYSTEM, flag("--think")).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
 
     let mut msg = format!("TASK: {task}\n\n{}", desk.observe());
     let (mut calls, mut model_ms, mut fresh, mut cached, mut out, mut gestures, mut refused) = (0, 0, 0, 0, 0, 0, 0);
@@ -186,7 +189,7 @@ fn main() {
     println!(
         "{{\"result\":\"{}\",\"bench\":\"{bench}\",\"check\":{},\"model_end\":{},\"model\":\"{}\",\"task_ms\":{task_ms},\"model_ms\":{model_ms},\"calls\":{calls},\"gestures\":{gestures},\"stopped_gestures\":{refused},\"in\":{fresh},\"cached\":{cached},\"out\":{out},\"mouse_ms\":{},\"left\":{}}}",
         if bench.is_empty() { "unchecked" } else if ok { "pass" } else { "fail" },
-        json_str(why), json_str(&end), brain.model, desk.mouse_ms, json_str(&left)
+        json_str(why), json_str(&end), brain.model(), desk.mouse_ms, json_str(&left)
     );
     drop(brain);
     std::process::exit(if ok || bench.is_empty() { 0 } else { 1 });

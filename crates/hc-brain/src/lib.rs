@@ -6,8 +6,38 @@ use hc_uia::{decide, words, Element, Key, Role, Verdict};
 #[cfg(windows)]
 mod act;
 pub mod claude;
+pub mod deepseek;
 #[cfg(windows)]
 pub mod desk;
+
+/// Whichever model drives: `deepseek-*` goes to the DeepSeek API, anything else to Claude Code.
+pub enum Driver {
+    Claude(claude::Brain),
+    DeepSeek(deepseek::Chat),
+}
+
+impl Driver {
+    pub fn start(model: &str, system: &str, think: bool) -> Result<Driver, String> {
+        if model.starts_with("deepseek") {
+            return deepseek::Chat::start(model, system, think).map(Driver::DeepSeek);
+        }
+        claude::Brain::start(model, system).map(Driver::Claude).map_err(|e| format!("claude: {e}"))
+    }
+
+    pub fn ask(&mut self, text: &str) -> Result<claude::Reply, String> {
+        match self {
+            Driver::Claude(b) => b.ask(text),
+            Driver::DeepSeek(c) => c.ask(text),
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        match self {
+            Driver::Claude(b) => &b.model,
+            Driver::DeepSeek(c) => &c.model,
+        }
+    }
+}
 
 pub const SYSTEM: &str = include_str!("system.txt");
 
@@ -152,6 +182,12 @@ pub fn may_enter(
         Place::Dialog if value.trim().is_empty() => Err("the file name is empty".into()),
         _ => Ok(()),
     }
+}
+
+/// Dragging with the fill tool floods the picture instead of drawing. Reads the canvas line.
+pub fn is_fill_tool(canvas: &str) -> bool {
+    let tool = canvas.split("active tool:").nth(1).unwrap_or("").to_lowercase();
+    ["remplissage", "fill"].iter().any(|w| tool.contains(w))
 }
 
 /// Lines that appeared and disappeared between two views of the same window.

@@ -70,13 +70,18 @@ cargo run --release -p hc-probe-dirty-rects
 
 ## Let a model drive
 
-Needs Claude Code installed and logged in. **Sends real keyboard and mouse input**; Esc twice stops it.
+Needs Claude Code installed and logged in (default model), or a DeepSeek API key. **Sends real keyboard and mouse input**; Esc twice stops it.
 What the front window it opened shows (control names, focused text) is sent to the model.
 
 ```powershell
 cargo run --release -p hc-brain --bin hc_run -- --bench t3
 cargo run --release -p hc-brain --bin hc_run -- --task "In Notepad, write: hello"
+# faster model, needs DEEPSEEK_API_KEY; add --think for drawing
+cargo run --release -p hc-brain --bin hc_run -- --bench t3 --model deepseek-flash
 ```
+
+[Sonnet and deepseek-flash compared](docs/results/2026-12-26-deepseek-flash.md): the fast one is
+quicker on simple tasks, and needs thinking on to draw reliably.
 
 ## Benchmark
 

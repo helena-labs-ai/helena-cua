@@ -60,3 +60,19 @@ fn diff_lists_both_sides() {
     let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     assert_eq!(diff(&v(&["a", "b"]), &v(&["b", "c"])), (v(&["c"]), v(&["a"])));
 }
+
+#[test]
+fn deepseek_answer_is_whole_or_refused() {
+    let v = |why: &str, text: &str| serde_json::json!({"choices": [{"finish_reason": why, "message": {"content": text}}],
+        "usage": {"prompt_cache_miss_tokens": 5, "prompt_cache_hit_tokens": 64, "completion_tokens": 3}});
+    let r = deepseek::read(&v("stop", "key enter")).unwrap();
+    assert_eq!((r.text.as_str(), r.fresh_in, r.cached_in, r.out), ("key enter", 5, 64, 3));
+    assert!(deepseek::read(&v("length", "drag 0,0 1")).is_err());
+    assert!(deepseek::read(&v("stop", " ")).is_err());
+}
+
+#[test]
+fn fill_tool_is_recognised() {
+    assert!(is_fill_tool("canvas 1032x637 px, active tool: Utilisation de l’outil Remplissage avec de la couleur"));
+    assert!(!is_fill_tool("canvas 1032x637 px, active tool: Utilisation de l’outil Pinceau sur la zone de dessin"));
+}

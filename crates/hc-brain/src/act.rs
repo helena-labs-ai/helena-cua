@@ -1,7 +1,7 @@
 //! Windows half, hands: each gesture passes the guard, is sent, then its effect is read back.
 
 use crate::desk::{class, now, paints, short, Desk, OWN_ESC};
-use crate::{diff, may_enter, may_press, Action, App, Place};
+use crate::{diff, is_fill_tool, may_enter, may_press, Action, App, Place};
 use hc_hands::{mouse, parse_chord, shell, win::*, Outcome};
 use hc_uia::{check_typed, decide, win::{describe, find_window}, Element, Key, Role, TypeCheck, Verdict};
 use std::path::Path;
@@ -288,7 +288,13 @@ impl Desk {
         if app != App::Paint || class(h) != "MSPaintApp" {
             return Outcome::Refused("the mouse is only for the Paint canvas".into());
         }
-        let Some(r) = self.canvas(h) else { return Outcome::Refused("canvas not found".into()) };
+        let Some(node) = self.nodes(h).into_iter().find(|n| n.key == "canvas") else {
+            return Outcome::Refused("canvas not found".into());
+        };
+        let r = node.rect;
+        if pts.len() > 1 && is_fill_tool(&node.line) {
+            return Outcome::Refused("the fill tool is active, it cannot draw a line: press the pencil or a brush first".into());
+        }
         let (w, hh) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
         if pts.iter().any(|&(x, y)| x < 1.0 || y < 1.0 || x > w - 2.0 || y > hh - 2.0) {
             return Outcome::Refused(format!("a point is outside the canvas ({w}x{hh})"));

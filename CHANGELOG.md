@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- `hc_run --model deepseek-flash [--think]`: a faster model through the DeepSeek API. 5/5 on Notepad
+  and Explorer; Paint 4/10 without thinking, 5/5 with.
+- Guard: a stroke is refused while the Paint fill tool is active.
 - `hc-brain` + `hc_run`: a model picks the gestures from a text view of the window, behind a guard;
   15/15 on the three bench tasks, refusals and double Esc tried for real.
 - `hc_t2`: opens a fresh tab even when Notepad restores an old file.

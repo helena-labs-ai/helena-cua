@@ -6,6 +6,7 @@
 //! hc_run --task "..."            leaves its windows open at the end
 //! hc_run --bench t1|t2|t3|t4|t5  fixed task, result checked without asking the model, cleaned up
 //! options: --model NAME (sonnet, deepseek-flash...), --think (DeepSeek only), --turns N, --quiet (no dialogue), --keep (keep the bench file),
+//! --moves N (mails that may be moved in Outlook, 0 by default), --skip-mail PREFIX,... (leave these mail ids out),
 //! --slow-typing (key by key, to compare), --blind (never show the model its drawing), --looks DIR (keep the pictures it was shown)
 
 #[cfg(windows)]
@@ -65,6 +66,8 @@ fn main() {
     let old_paint = paints();
     let mut desk = Desk::new();
     desk.slow_typing = flag("--slow-typing");
+    desk.moves_left = opt("--moves").and_then(|s| s.parse().ok()).unwrap_or(0);
+    desk.skip_mail = opt("--skip-mail").map(|s| s.split(',').filter(|p| !p.is_empty()).map(String::from).collect()).unwrap_or_default();
     let t0 = Instant::now();
     let blind = flag("--blind");
     let system = if blind { SYSTEM.to_string() } else { format!("{SYSTEM}{LOOK}") };
@@ -200,6 +203,7 @@ fn main() {
     if task_ms == 0 {
         task_ms = t0.elapsed().as_millis();
     }
+    desk.restore_unread();
     if desk.mouse_ms > 0 {
         mouse::move_to(home.0, home.1);
     }
@@ -246,6 +250,8 @@ fn main() {
         let stem = path.file_stem().unwrap().to_string_lossy().to_string();
         match desk.mine[0].1 {
             App::Explorer => close_window(h),
+            // Not ours: it was open before us.
+            App::Outlook => {}
             App::Notepad => {
                 let ours = title(h).contains(&stem)
                     || (bring_front(h)

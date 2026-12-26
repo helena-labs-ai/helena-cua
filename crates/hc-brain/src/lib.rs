@@ -6,6 +6,8 @@ use hc_uia::{decide, words, Element, Key, Role, Verdict};
 
 #[cfg(windows)]
 mod act;
+#[cfg(windows)]
+mod mail;
 pub mod claude;
 pub mod deepseek;
 pub mod pic;
@@ -71,6 +73,8 @@ pub enum Action {
     Key(String),
     Type(String),
     Press(usize),
+    /// File one mail, by its number, into one of `FOLDERS` of its own account.
+    Move(usize, &'static str),
     /// Canvas points; one point is a click.
     Stroke(Vec<(f64, f64)>),
     Wait(u64),
@@ -83,6 +87,23 @@ pub enum App {
     Notepad,
     Paint,
     Explorer,
+    /// The Outlook already open: the only application we join instead of starting.
+    Outlook,
+}
+
+/// The only places a mail can go. `Inbox` puts it back. No trash, no junk, no other account.
+pub const FOLDERS: &[&str] = &["À traiter", "Receipts", "Newsletters", "Notifications", "Personal", "Inbox"];
+
+/// In Outlook, filing a mail is the whole vocabulary: no key, no typing, no button. So nothing can
+/// be sent, deleted or answered, whatever a mail tells the model to do.
+pub fn outlook_allows(a: &Action) -> bool {
+    matches!(a, Action::Move(..))
+}
+
+/// Is this folder of the tree the one asked for? The inbox has a local name on some accounts.
+pub fn same_folder(shown: &str, wanted: &str) -> bool {
+    let shown = shown.trim();
+    shown == wanted || (wanted == "Inbox" && shown == "Boîte de réception")
 }
 
 const KEYS: &[&str] = &[
@@ -105,6 +126,7 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
             "notepad" => Ok(Action::Open(App::Notepad)),
             "paint" => Ok(Action::Open(App::Paint)),
             "explorer" => Ok(Action::Open(App::Explorer)),
+            "outlook" => Ok(Action::Open(App::Outlook)),
             a => Err(format!("application not allowed: {a:?}")),
         },
         "key" => {
@@ -115,6 +137,12 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
         "type" if rest.chars().any(char::is_control) => Err("control character in text".into()),
         "type" => Ok(Action::Type(rest.to_string())),
         "press" => rest.trim().trim_start_matches('#').parse().map(Action::Press).map_err(|_| format!("bad id {rest:?}")),
+        "move" => {
+            let (n, to) = rest.trim().split_once(' ').ok_or("move needs #N FOLDER")?;
+            let n = n.trim_start_matches('#').parse().map_err(|_| format!("bad id {n:?}"))?;
+            let to = FOLDERS.iter().find(|f| **f == to.trim()).ok_or(format!("folder not allowed: {to:?}"))?;
+            Ok(Action::Move(n, to))
+        }
         "click" => match nums(rest)?[..] {
             [x, y] => Ok(Action::Stroke(vec![(x, y)])),
             _ => Err("click needs X Y".into()),
@@ -152,7 +180,7 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
 pub fn is_prose(line: &str) -> bool {
     let line = line.trim();
     let first = line.split(' ').next().unwrap_or("");
-    let verb = ["open", "key", "type", "press", "click", "drag", "circle", "wait", "done", "fail"];
+    let verb = ["open", "key", "type", "press", "move", "click", "drag", "circle", "wait", "done", "fail"];
     line.split_whitespace().count() >= 5 && first.starts_with(|c: char| c.is_uppercase())
         && !verb.contains(&first.to_lowercase().as_str()) && parse_line(line).is_err()
 }

@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+
+- Outlook: `open outlook` joins the Outlook already open and `move #N FOLDER` files a mail in a folder of its own account. It is the only gesture allowed there: no key, no typing, no button, so nothing can be sent or deleted. `--moves N` caps the run (0 by default), `--skip-mail` leaves an account out. Unread mails stay unread. First real run with Sonnet: 20 mails in 25.9 s, 20 moves confirmed out of 20; one run, mostly look-alike receipts, folders chosen by the model and not graded. The button names are known in French, the English ones are untested.
 - Faster, same model: Notepad 7.6 -> 2.5 s, Explorer 4.0 -> 2.4 s, Paint 15.7 -> 12.5 s. Text inserted at
   once, gestures played while the model writes, checked `done` in the same reply
   ([measures](docs/results/2026-12-26-speed.md)).

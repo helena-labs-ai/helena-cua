@@ -4,7 +4,7 @@
 use crate::{diff, App};
 use hc_hands::{mouse, win::*};
 use hc_uia::win::Uia;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
@@ -44,19 +44,25 @@ pub fn class(h: HWND) -> String {
     String::from_utf16_lossy(&b[..n])
 }
 
-unsafe extern "system" fn paint_cb(h: HWND, l: LPARAM) -> BOOL {
-    if IsWindowVisible(h).as_bool() && class(h) == "MSPaintApp" {
+unsafe extern "system" fn visible_cb(h: HWND, l: LPARAM) -> BOOL {
+    if IsWindowVisible(h).as_bool() {
         (*(l.0 as *mut Vec<isize>)).push(h.0 as isize);
     }
     BOOL(1)
 }
 
-pub fn paints() -> Vec<isize> {
+/// Visible top-level windows of this class.
+pub fn windows_of(wanted: &str) -> Vec<isize> {
     let mut v: Vec<isize> = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(paint_cb), LPARAM(&mut v as *mut _ as isize));
+        let _ = EnumWindows(Some(visible_cb), LPARAM(&mut v as *mut _ as isize));
     }
+    v.retain(|&h| class(HWND(h as *mut _)) == wanted);
     v
+}
+
+pub fn paints() -> Vec<isize> {
+    windows_of("MSPaintApp")
 }
 
 pub(crate) struct Node {
@@ -77,6 +83,12 @@ pub struct Desk {
     pub(crate) all_selected: bool,
     /// Key by key only, as before 26/12 (for measuring).
     pub slow_typing: bool,
+    /// Mails that may still be moved in this run.
+    pub moves_left: usize,
+    /// Mails whose id starts like this are never shown nor touched (an account left out).
+    pub skip_mail: Vec<String>,
+    /// Mails that were unread when first listed.
+    pub(crate) seen_unread: HashSet<String>,
     ids: HashMap<String, usize>,
     pub(crate) keys: Vec<String>,
     seen: HashMap<isize, Vec<String>>,
@@ -106,7 +118,7 @@ impl Desk {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Desk {
         let uia = Uia::new().expect("UI Automation");
-        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, ids: HashMap::new(), keys: vec![], seen: HashMap::new() }
+        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new() }
     }
 
     /// The front window, if it is ours or a dialog of ours.
@@ -128,6 +140,8 @@ impl Desk {
     pub(crate) fn nodes(&mut self, h: HWND) -> Vec<Node> {
         // Lists of files in Explorer and file dialogs are private and useless here: left out.
         let no_items = matches!(class(h).as_str(), "CabinetWClass" | "#32770");
+        // In Outlook the mails are the only thing shown: no folder, no button, no open message.
+        let mail = self.mine.iter().any(|m| m.0 == h.0 as isize && m.1 == App::Outlook) || class(h) == "Outlook Host";
         let auto = &self.uia.auto;
         let read = || -> windows::core::Result<IUIAutomationElementArray> {
             unsafe {
@@ -151,13 +165,13 @@ impl Desk {
                 (
                     el.CachedControlType().map(|c| c.0).unwrap_or(0),
                     el.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default(),
-                    short(&el.CachedName().map(|s| s.to_string()).unwrap_or_default(), 60),
+                    short(&el.CachedName().map(|s| s.to_string()).unwrap_or_default(), if mail { 220 } else { 60 }),
                     el.CachedBoundingRectangle().unwrap_or_default(),
                     el.CachedIsOffscreen().is_ok_and(|b| b.as_bool()),
                     el.CachedIsEnabled().is_ok_and(|b| b.as_bool()),
                 )
             };
-            if off {
+            if off || (mail && (ct != 50007 || !id.starts_with("AQA") || self.skip_mail.iter().any(|p| id.starts_with(p)))) {
                 continue;
             }
             if id == "image" && ct == 50026 {
@@ -170,12 +184,16 @@ impl Desk {
                 continue;
             }
             // A radio button may carry its state in its name: keep that out of its identity.
-            let base = format!("{}|{ct}|{id}|{}", h.0 as isize, if ct == 50013 { "" } else { &name });
+            // So does a mail ("unread").
+            let base = format!("{}|{ct}|{id}|{}", h.0 as isize, if ct == 50013 || mail { "" } else { &name });
             let n = count.entry(base.clone()).or_insert(0);
             *n += 1;
             let key = format!("{base}|{n}");
             let next = self.keys.len() + 1;
             let num = *self.ids.entry(key.clone()).or_insert(next);
+            if mail && num == next && crate::mail::unread(&name) {
+                self.seen_unread.insert(key.clone());
+            }
             if num == next {
                 self.keys.push(key.clone());
             }
@@ -204,7 +222,7 @@ impl Desk {
 
     /// Text view of the front window: whole the first time, then only what changed.
     pub fn observe(&mut self) -> String {
-        let Some((h, _)) = self.front() else {
+        let Some((h, app)) = self.front() else {
             return if self.mine.is_empty() {
                 "No window of yours yet: use open.".into()
             } else {
@@ -212,7 +230,9 @@ impl Desk {
             };
         };
         let mut s = format!("window: {:?}\n", short(&title(h), 120));
-        if let Some(e) = self.uia.focused() {
+        if app == App::Outlook {
+            s += &format!("mails you may still move: {}\n", self.moves_left);
+        } else if let Some(e) = self.uia.focused() {
             s += &format!("focus: {} {:?}", e.role.name(), short(&e.name, 60));
             if let Some(v) = &e.value {
                 s += &format!(" value {:?}", short(v, 300));

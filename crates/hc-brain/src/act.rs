@@ -1,7 +1,7 @@
 //! Windows half, hands: each gesture passes the guard, is sent, then its effect is read back.
 
-use crate::desk::{class, now, paints, short, Desk, OWN_ESC};
-use crate::{diff, is_fill_tool, is_save_button, may_enter, may_press, may_save, Action, App, Place};
+use crate::desk::{class, now, paints, short, windows_of, Desk, OWN_ESC};
+use crate::{diff, is_fill_tool, is_save_button, may_enter, may_press, may_save, outlook_allows, Action, App, Place};
 use hc_hands::{mouse, parse_chord, shell, win::*, Outcome};
 use hc_uia::{check_typed, decide, win::{describe, find_window}, Element, Key, Role, TypeCheck, Verdict};
 use std::path::Path;
@@ -33,6 +33,9 @@ impl Desk {
         let Some((h, app)) = self.front() else {
             return Outcome::Refused("the front window is not one we opened".into());
         };
+        if app == App::Outlook && !outlook_allows(a) {
+            return Outcome::Refused("in Outlook only move #N FOLDER is allowed".into());
+        }
         let replace = std::mem::take(&mut self.all_selected);
         match a {
             Action::Key(k) => {
@@ -43,6 +46,8 @@ impl Desk {
             }
             Action::Type(t) => self.type_in(h, t, replace),
             Action::Press(n) => self.press(h, *n),
+            Action::Move(n, to) if app == App::Outlook => self.move_mail(h, *n, to),
+            Action::Move(..) => Outcome::Refused("move is only for Outlook".into()),
             Action::Stroke(p) => self.stroke(h, app, p),
             _ => Outcome::Refused("not a gesture".into()),
         }
@@ -62,6 +67,12 @@ impl Desk {
                     raw = paints().into_iter().find(|w| !old.contains(w)).unwrap_or(0);
                     raw != 0
                 });
+            }
+            App::Outlook => {
+                raw = windows_of("Outlook Host").first().copied().unwrap_or(0);
+                if raw == 0 {
+                    return Outcome::Refused("Outlook is not open".into());
+                }
             }
             App::Explorer => {
                 let old = explorers();
@@ -120,6 +131,7 @@ impl Desk {
                     ok
                 })
             }
+            App::Outlook => wait_until(MS(5000), || !self.nodes(h).is_empty()),
             App::Explorer => {
                 std::thread::sleep(MS(400));
                 true
@@ -418,7 +430,7 @@ impl Desk {
     }
 }
 
-fn activate(e: &IUIAutomationElement) -> bool {
+pub(crate) fn activate(e: &IUIAutomationElement) -> bool {
     unsafe {
         if let Ok(p) = e.GetCurrentPattern(UIA_SelectionItemPatternId).and_then(|p| p.cast::<IUIAutomationSelectionItemPattern>()) {
             p.Select().is_ok()

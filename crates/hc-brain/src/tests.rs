@@ -83,6 +83,22 @@ fn save_button_is_recognised() {
 }
 
 #[test]
+fn outlook_only_files_mails() {
+    assert_eq!(parse_line("open outlook"), Ok(Action::Open(App::Outlook)));
+    assert_eq!(parse_line("move #12 À traiter"), Ok(Action::Move(12, "À traiter")));
+    assert_eq!(parse_line("move 3 Receipts"), Ok(Action::Move(3, "Receipts")));
+    for l in ["move #1 Deleted Items", "move #1 Éléments supprimés", "move #1 Junk Email", "move #1 receipts", "move #1", "move Receipts", "move #x Personal"] {
+        assert!(parse_line(l).is_err(), "{l:?}");
+    }
+    for l in ["key delete", "key ctrl+a", "key enter", "type hello", "press #1", "click 3 4", "open notepad"] {
+        assert!(!outlook_allows(&parse_line(l).unwrap()), "{l:?}");
+    }
+    assert!(outlook_allows(&Action::Move(1, "Personal")));
+    assert!(same_folder("Boîte de réception", "Inbox") && same_folder("Receipts", "Receipts"));
+    assert!(!same_folder("Deleted Items", "Inbox") && !same_folder("Receipts 2", "Receipts"));
+}
+
+#[test]
 fn diff_lists_both_sides() {
     let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     assert_eq!(diff(&v(&["a", "b"]), &v(&["b", "c"])), (v(&["c"]), v(&["a"])));

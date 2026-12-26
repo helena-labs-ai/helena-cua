@@ -53,6 +53,10 @@ fn main() -> Result<()> {
 
         // Safety: never send input to a window we did not verify (lesson from the first run,
         // where the stroke and Ctrl+Z went to the browser in front).
+        // Windows refuses SetForegroundWindow to a background process unless it just got input:
+        // a bare Alt tap lifts the lock (no stroke, no shortcut is sent).
+        key(VK_MENU, false); key(VK_MENU, true);
+        let _ = ShowWindow(paint, SW_RESTORE);
         let _ = SetForegroundWindow(paint);
         std::thread::sleep(Duration::from_millis(400));
         if GetForegroundWindow() != paint {
@@ -69,6 +73,7 @@ fn main() -> Result<()> {
             let el = |s: Instant| s.elapsed().as_secs_f64() * 1000.0;
             std::thread::sleep(Duration::from_millis(1500));
             let h = HWND(paint_raw as *mut core::ffi::c_void);
+            key(VK_MENU, false); key(VK_MENU, true);
             let _ = SetForegroundWindow(h);
             std::thread::sleep(Duration::from_millis(400));
             if GetForegroundWindow() != h {
@@ -138,6 +143,16 @@ fn main() -> Result<()> {
             for f in &img { let mut set = std::collections::HashSet::new();
                 for r in &f.rects { for ty in (r.top / 32)..=((r.bottom - 1).max(r.top) / 32) { for tx in (r.left / 32)..=((r.right - 1).max(r.left) / 32) { set.insert((tx, ty)); } } }
                 tiles += set.len(); }
+            // same rects clipped to the Paint window: what helena-cua would actually look at
+            let (wl, wt, wrr, wb) = (wr.left - dc.left, wr.top - dc.top, wr.right - dc.left, wr.bottom - dc.top);
+            let win_area = ((wrr - wl) as f64) * ((wb - wt) as f64);
+            let mut in_area = 0.0; let mut in_frames = 0usize;
+            for f in &img { let mut a = 0.0;
+                for r in &f.rects { let (l, t, rr, b) = (r.left.max(wl), r.top.max(wt), r.right.min(wrr), r.bottom.min(wb));
+                    if rr > l && b > t { a += ((rr - l) as f64) * ((b - t) as f64); } }
+                if a > 0.0 { in_frames += 1; in_area += a; } }
+            println!("{:<8} dans Paint : {} images touchent la fenetre, {:.1} Ko de pixels changes au total ({:.2} % de la fenetre par image touchee)",
+                name, in_frames, in_area * 4.0 / 1024.0, if in_frames == 0 { 0.0 } else { 100.0 * in_area / win_area / in_frames as f64 });
             let meta: Vec<f64> = img.iter().map(|f| f.meta_us).collect();
             let mmax = meta.iter().cloned().fold(0.0, f64::max);
             let dur = (b - a) / 1000.0;

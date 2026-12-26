@@ -76,3 +76,22 @@ fn fill_tool_is_recognised() {
     assert!(is_fill_tool("canvas 1032x637 px, active tool: Utilisation de l’outil Remplissage avec de la couleur"));
     assert!(!is_fill_tool("canvas 1032x637 px, active tool: Utilisation de l’outil Pinceau sur la zone de dessin"));
 }
+
+#[test]
+fn picture_keeps_its_colours() {
+    // One orange pixel, one blue, in BGRA.
+    let b = pic::png(2, 1, &[0, 128, 255, 0, 255, 0, 0, 0]).unwrap();
+    let mut r = png::Decoder::new(&b[..]).read_info().unwrap();
+    let mut out = vec![0; r.output_buffer_size()];
+    r.next_frame(&mut out).unwrap();
+    assert_eq!(out, [255, 128, 0, 0, 0, 255]);
+    assert!(pic::b64(&b).starts_with("iVBOR"));
+}
+
+#[test]
+fn only_sentences_are_skipped() {
+    assert!(is_prose("The orange circle is drawn. Now fill it yellow."));
+    for l in ["press #12", "Press the button number twelve now", "rightclick 3 4 5 6 7", "I will click", "```", "Type a b c d e"] {
+        assert!(!is_prose(l), "{l:?} was skipped");
+    }
+}

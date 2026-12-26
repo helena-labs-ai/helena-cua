@@ -33,7 +33,11 @@ impl Desk {
             return Outcome::Refused("the front window is not one we opened".into());
         };
         match a {
-            Action::Key(k) => self.key(h, app, k),
+            Action::Key(k) => {
+                // Undo and redo change the drawing too: a new picture is due.
+                self.drawn |= app == App::Paint && matches!(k.as_str(), "ctrl+z" | "ctrl+y");
+                self.key(h, app, k)
+            }
             Action::Type(t) => self.type_in(h, t),
             Action::Press(n) => self.press(h, *n),
             Action::Stroke(p) => self.stroke(h, app, p),
@@ -304,6 +308,7 @@ impl Desk {
         let t = Instant::now();
         let res = mouse::drag(h, &px);
         self.mouse_ms += t.elapsed().as_millis();
+        self.drawn = true;
         match res {
             Ok(()) => Outcome::Unverifiable(format!("{} points sent to the canvas", px.len())),
             Err(why) => Outcome::Refused(why),

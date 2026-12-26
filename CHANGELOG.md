@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- The model sees its Paint canvas after its strokes (`--blind` turns it off, `--looks DIR` keeps the pictures).
+  Flash without thinking: 12/20 against 9/20 blind, wrong "done" 3 against 10.
+- Sun check rewritten: it missed one-pixel rays and accepted dots, flat dashes and a missing outline.
+  The earlier 4/10 for flash is unreliable.
+- A sentence between gestures is skipped instead of stopping the list.
 - `hc_run --model deepseek-flash [--think]`: a faster model through the DeepSeek API. 5/5 on Notepad
   and Explorer; Paint 4/10 without thinking, 5/5 with.
 - Guard: a stroke is refused while the Paint fill tool is active.

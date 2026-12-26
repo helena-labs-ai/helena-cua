@@ -104,8 +104,8 @@ pub fn check(p: &Picture, outer: f64) -> Result<String, String> {
     Ok(format!("circle, {RAYS} rays and yellow disc found, {w}x{h} px, zoom {scale:.2}"))
 }
 
-/// Is there a sun, whoever drew it? A solid yellow disc, a white sky (no leaked fill), and at
-/// least `rays` separate strokes met when walking around the disc at some distance.
+/// Is there a sun, whoever drew it? A solid yellow disc, a white sky (no leaked fill), and
+/// exactly `rays` separate strokes around it, none touching the circle.
 pub fn looks_like_sun(p: &Picture, rays: usize) -> Result<String, String> {
     let yellow = |c: (u8, u8, u8)| c.0 > 200 && c.1 > 170 && c.2 < 130;
     let (mut n, mut sx, mut sy) = (0usize, 0f64, 0f64);
@@ -132,19 +132,68 @@ pub fn looks_like_sun(p: &Picture, rays: usize) -> Result<String, String> {
             return Err(format!("disc not solid yellow at {k}0 % of its radius"));
         }
     }
-    let runs: Vec<usize> = (22..=60)
-        .map(|k| {
-            let ring: Vec<bool> = around(r * k as f64 / 20.0).map(|(x, y)| p.ink(x, y)).collect();
-            if ring.iter().filter(|b| **b).count() > 432 {
-                return 0;
-            }
-            (0..720).filter(|&i| ring[i] && !ring[(i + 719) % 720]).count()
+    let orange = |c: (u8, u8, u8)| c.0 > 200 && (80..=190).contains(&c.1) && c.2 < 120;
+    let bare = (0..360)
+        .map(|i| (i as f64).to_radians().sin_cos())
+        .filter(|(s, c)| {
+            !(-2..=8).any(|d| {
+                let (x, y) = (cx + (r + d as f64) * c, cy + (r + d as f64) * s);
+                (-1..=1).any(|a| (-1..=1).any(|b| p.rgb(x + a as f64, y + b as f64).is_some_and(orange)))
+            })
         })
-        .collect();
-    // Three distances in a row: the rough edge of the circle alone also looks like short runs.
-    let best = runs.windows(3).filter_map(|w| w.iter().min()).max().copied().unwrap_or(0);
-    if best < rays {
+        .count();
+    if bare > 36 {
+        return Err(format!("no orange outline on {bare} of 360 degrees"));
+    }
+    // Every separate piece of ink outside the circle, whatever its distance or thickness.
+    // Pieces at most 2 px apart are one: brushes leave small holes.
+    let mut seen = vec![false; p.w * p.h];
+    let mut angles: Vec<f64> = vec![];
+    for start in 0..p.w * p.h {
+        if seen[start] || !p.ink((start % p.w) as f64, (start / p.w) as f64) {
+            continue;
+        }
+        seen[start] = true;
+        let (mut todo, mut piece) = (vec![start], vec![]);
+        while let Some(i) = todo.pop() {
+            let (x, y) = ((i % p.w) as i64, (i / p.w) as i64);
+            piece.push((x as f64, y as f64));
+            for (dx, dy) in (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))) {
+                let (a, b) = (x + dx, y + dy);
+                if a >= 0 && b >= 0 && a < p.w as i64 && b < p.h as i64 {
+                    let k = b as usize * p.w + a as usize;
+                    if !seen[k] && p.ink(a as f64, b as f64) {
+                        seen[k] = true;
+                        todo.push(k);
+                    }
+                }
+            }
+        }
+        let far = piece.iter().map(|q| (q.0 - piece[0].0).hypot(q.1 - piece[0].1)).fold(0.0, f64::max);
+        // The disc with its circle, and whatever touches it, is not a ray; a speck is not one either.
+        if far < 8.0 || piece.iter().any(|q| (q.0 - cx).hypot(q.1 - cy) < r) {
+            continue;
+        }
+        let n = piece.len() as f64;
+        let (mx, my) = (piece.iter().map(|q| q.0).sum::<f64>() / n, piece.iter().map(|q| q.1).sum::<f64>() / n);
+        // A ray points outwards: longer along the radius than across it. A dot or a dash is not one.
+        let (ux, uy) = ((mx - cx) / (mx - cx).hypot(my - cy), (my - cy) / (mx - cx).hypot(my - cy));
+        let span = |a: f64, b: f64| {
+            let v = piece.iter().map(|q| q.0 * a + q.1 * b);
+            v.clone().fold(f64::MIN, f64::max) - v.fold(f64::MAX, f64::min)
+        };
+        if span(-uy, ux) > 0.6 * span(ux, uy) {
+            return Err("a stroke around the circle does not point outwards".into());
+        }
+        angles.push((my - cy).atan2(mx - cx).to_degrees());
+    }
+    let best = angles.len();
+    if best != rays {
         return Err(format!("{best} rays seen, {rays} wanted"));
+    }
+    angles.sort_by(f64::total_cmp);
+    if (0..best).any(|i| (angles[(i + 1) % best] - angles[i]).rem_euclid(360.0) < 15.0) {
+        return Err("two rays on the same side: not all around the circle".into());
     }
     Ok(format!("yellow disc of radius {r:.0} px and {best} rays"))
 }
@@ -199,6 +248,69 @@ mod tests {
         assert!(looks_like_sun(&draw(&all[..1], true, false), 6).is_err());
         assert!(looks_like_sun(&draw(&all, false, false), 6).unwrap_err().contains("yellow pixels"));
         assert!(looks_like_sun(&draw(&all, true, true), 6).unwrap_err().contains("leaked"));
+    }
+
+    /// What the pencil draws: one-pixel lines on a real canvas, `gap` px away from the circle.
+    fn thin(rays: usize, gap: f64) -> Picture {
+        let (w, h) = (1032usize, 637usize);
+        let mut p = Picture { w, h, bgra: vec![255; w * h * 4] };
+        let mut put = |x: f64, y: f64, c: [u8; 3]| {
+            let i = (y.round() as usize * w + x.round() as usize) * 4;
+            p.bgra[i..i + 3].copy_from_slice(&c);
+        };
+        for y in -120..=120i32 {
+            for x in -120..=120i32 {
+                let d = (x as f64).hypot(y as f64);
+                if d <= 120.0 {
+                    put(516.0 + x as f64, 318.0 + y as f64, if d > 119.0 { [39, 127, 255] } else { [0, 242, 255] });
+                }
+            }
+        }
+        for k in 0..rays {
+            let (s, c) = (k as f64 * PI / 4.0).sin_cos();
+            for i in 0..80 {
+                let d = 120.0 + gap + i as f64 / 2.0;
+                // One pixel off centre, as in real drawings.
+                put(517.0 + d * c, 319.0 + d * s, [39, 127, 255]);
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn one_pixel_rays_count() {
+        assert!(looks_like_sun(&thin(8, 48.0), 8).unwrap().contains("8 rays"));
+        assert!(looks_like_sun(&thin(8, 15.0), 8).unwrap().contains("8 rays"));
+        assert!(looks_like_sun(&thin(9, 48.0), 8).is_ok(), "the ninth lies on the first");
+        assert!(looks_like_sun(&thin(7, 48.0), 8).unwrap_err().contains("7 rays"));
+    }
+
+    #[test]
+    fn outline_is_needed() {
+        let mut p = thin(8, 48.0);
+        for i in 0..p.w * p.h {
+            let d = ((i % p.w) as f64 - 516.0).hypot((i / p.w) as f64 - 318.0);
+            if d <= 120.0 {
+                p.bgra[i * 4..i * 4 + 3].copy_from_slice(&[0, 242, 255]);
+            }
+        }
+        assert!(looks_like_sun(&p, 8).unwrap_err().contains("outline"));
+    }
+
+    #[test]
+    fn dots_and_dashes_are_not_rays() {
+        let mut p = thin(7, 48.0);
+        for i in 0..30 {
+            // The eighth, at 315 degrees, drawn flat.
+            let k = (195 * p.w + 625 + i) * 4;
+            p.bgra[k..k + 3].copy_from_slice(&[39, 127, 255]);
+        }
+        assert!(looks_like_sun(&p, 8).unwrap_err().contains("outwards"));
+    }
+
+    #[test]
+    fn rays_must_not_touch() {
+        assert!(looks_like_sun(&thin(8, -2.0), 8).unwrap_err().contains("0 rays"));
     }
 
     #[test]

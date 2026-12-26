@@ -24,9 +24,15 @@ impl Chat {
         Ok(Chat { agent, auth: format!("Bearer {key}"), history, asked: model.into(), think, model: String::new() })
     }
 
-    pub fn ask(&mut self, text: &str) -> Result<Reply, String> {
+    pub fn ask(&mut self, text: &str, look: Option<&[u8]>) -> Result<Reply, String> {
         let t = Instant::now();
-        self.history.push(json!({"role": "user", "content": text}));
+        let content = match look {
+            None => json!(text),
+            Some(png) => json!([
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", crate::pic::b64(png))}}]),
+        };
+        self.history.push(json!({"role": "user", "content": content}));
         let mode = if self.think { "enabled" } else { "disabled" };
         let body = json!({"model": self.asked, "messages": self.history, "max_tokens": 4000,
             "thinking": {"type": mode}});

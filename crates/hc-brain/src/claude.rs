@@ -42,9 +42,15 @@ impl Brain {
         Ok(Brain { child, stdin, lines, model: String::new() })
     }
 
-    pub fn ask(&mut self, text: &str) -> Result<Reply, String> {
+    pub fn ask(&mut self, text: &str, look: Option<&[u8]>) -> Result<Reply, String> {
         let t = Instant::now();
-        let msg = json!({"type": "user", "message": {"role": "user", "content": text}});
+        let content = match look {
+            None => json!(text),
+            Some(png) => json!([
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": crate::pic::b64(png)}},
+                {"type": "text", "text": text}]),
+        };
+        let msg = json!({"type": "user", "message": {"role": "user", "content": content}});
         writeln!(self.stdin, "{msg}").and_then(|_| self.stdin.flush()).map_err(|e| e.to_string())?;
         let mut r = Reply::default();
         loop {

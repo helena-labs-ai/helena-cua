@@ -16,6 +16,8 @@ hc-uia = { path = "../hc-uia" }
 hc-hands = { path = "../hc-hands" }
 serde_json = "1"
 ureq = "2"
+png = "0.17"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.58.0", features = ["Win32_Foundation","Win32_UI_Accessibility","Win32_System_Com","Win32_System_Ole","Win32_System_Variant","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging"] }

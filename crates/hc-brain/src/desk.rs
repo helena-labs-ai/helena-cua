@@ -71,6 +71,8 @@ pub struct Desk {
     /// Windows opened during this run.
     pub mine: Vec<(isize, App)>,
     pub mouse_ms: u128,
+    /// Strokes were sent since the last picture.
+    pub drawn: bool,
     ids: HashMap<String, usize>,
     pub(crate) keys: Vec<String>,
     seen: HashMap<isize, Vec<String>>,
@@ -100,7 +102,7 @@ impl Desk {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Desk {
         let uia = Uia::new().expect("UI Automation");
-        Desk { uia, mine: vec![], mouse_ms: 0, ids: HashMap::new(), keys: vec![], seen: HashMap::new() }
+        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, ids: HashMap::new(), keys: vec![], seen: HashMap::new() }
     }
 
     /// The front window, if it is ours or a dialog of ours.
@@ -173,6 +175,19 @@ impl Desk {
 
     pub(crate) fn canvas(&mut self, h: HWND) -> Option<RECT> {
         self.nodes(h).into_iter().find(|n| n.key == "canvas").map(|n| n.rect)
+    }
+
+    /// The Paint canvas as a PNG, nothing around it. Only a Paint window opened during this run.
+    pub fn look(&mut self) -> Result<Vec<u8>, String> {
+        let (h, app) = self.front().ok_or("the front window is not ours")?;
+        if app != App::Paint || class(h) != "MSPaintApp" {
+            return Err("no canvas in front".into());
+        }
+        let r = self.canvas(h).ok_or("canvas not found")?;
+        std::thread::sleep(Duration::from_millis(120)); // let Paint show the last stroke
+        let p = hc_hands::see::capture(h, r)?;
+        self.drawn = false;
+        crate::pic::png(p.w, p.h, &p.bgra)
     }
 
     /// Text view of the front window: whole the first time, then only what changed.

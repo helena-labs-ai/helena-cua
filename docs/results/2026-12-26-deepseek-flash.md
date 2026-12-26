@@ -4,6 +4,9 @@ Same bench as [phase 4](2026-12-26-phase4-model-drives.md), same guard, same tex
 screenshot. `deepseek-flash` through its API, thinking off or on (`--think`), on one kept-alive
 connection. Verdicts come from the file or the window, never from the model.
 
+> **Correction, same day:** the T1 check missed one-pixel rays, so the 4/10 below is unreliable.
+> See [the later measure](2026-12-26-look.md).
+
 ## Final build
 
 | Task | Model | Pass | Time per run (s) |

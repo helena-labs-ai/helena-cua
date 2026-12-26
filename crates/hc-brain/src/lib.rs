@@ -7,6 +7,7 @@ use hc_uia::{decide, words, Element, Key, Role, Verdict};
 mod act;
 pub mod claude;
 pub mod deepseek;
+pub mod pic;
 #[cfg(windows)]
 pub mod desk;
 
@@ -24,10 +25,11 @@ impl Driver {
         claude::Brain::start(model, system).map(Driver::Claude).map_err(|e| format!("claude: {e}"))
     }
 
-    pub fn ask(&mut self, text: &str) -> Result<claude::Reply, String> {
+    /// `look`: a PNG shown with the text.
+    pub fn ask(&mut self, text: &str, look: Option<&[u8]>) -> Result<claude::Reply, String> {
         match self {
-            Driver::Claude(b) => b.ask(text),
-            Driver::DeepSeek(c) => c.ask(text),
+            Driver::Claude(b) => b.ask(text, look),
+            Driver::DeepSeek(c) => c.ask(text, look),
         }
     }
 
@@ -40,6 +42,8 @@ impl Driver {
 }
 
 pub const SYSTEM: &str = include_str!("system.txt");
+/// Added to `SYSTEM` when the model is shown its drawing.
+pub const LOOK: &str = include_str!("look.txt");
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -121,6 +125,16 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
         k if rest.is_empty() && KEYS.contains(&k) => Ok(Action::Key(k.to_string())),
         _ => Err(format!("unknown gesture: {line:?}")),
     }
+}
+
+/// A sentence said between gestures: skipped, it sends nothing. Anything that starts like a
+/// gesture, or is too short to be a sentence, stays an error that stops the list.
+pub fn is_prose(line: &str) -> bool {
+    let line = line.trim();
+    let first = line.split(' ').next().unwrap_or("");
+    let verb = ["open", "key", "type", "press", "click", "drag", "circle", "wait", "done", "fail"];
+    line.split_whitespace().count() >= 5 && first.starts_with(|c: char| c.is_uppercase())
+        && !verb.contains(&first.to_lowercase().as_str()) && parse_line(line).is_err()
 }
 
 /// Points at most 6 px apart: Paint misses the middle of a jump.

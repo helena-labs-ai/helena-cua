@@ -5,11 +5,12 @@
 //!
 //! hc_run --task "..."            leaves its windows open at the end
 //! hc_run --bench t1|t2|t3        fixed task, result checked without asking the model, cleaned up
-//! options: --model NAME (sonnet, deepseek-flash...), --think (DeepSeek only), --turns N, --quiet (no dialogue), --keep (keep the bench file)
+//! options: --model NAME (sonnet, deepseek-flash...), --think (DeepSeek only), --turns N, --quiet (no dialogue), --keep (keep the bench file),
+//! --blind (never show the model its drawing), --looks DIR (keep the pictures it was shown)
 
 #[cfg(windows)]
 fn main() {
-    use hc_brain::{desk::*, parse_line, Action, App, Driver, SYSTEM};
+    use hc_brain::{desk::*, is_prose, parse_line, Action, App, Driver, LOOK, SYSTEM};
     use hc_hands::{file_url, mouse, shell::*, sun, win::*, Outcome};
     use hc_uia::json_str;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,7 +49,11 @@ fn main() {
     let old_paint = paints();
     let mut desk = Desk::new();
     let t0 = Instant::now();
-    let mut brain = Driver::start(&opt("--model").unwrap_or("sonnet".into()), SYSTEM, flag("--think")).unwrap_or_else(|e| {
+    let blind = flag("--blind");
+    let system = if blind { SYSTEM.to_string() } else { format!("{SYSTEM}{LOOK}") };
+    let mut look: Option<Vec<u8>> = None;
+    let mut looks = 0;
+    let mut brain = Driver::start(&opt("--model").unwrap_or("sonnet".into()), &system, flag("--think")).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
@@ -57,7 +62,7 @@ fn main() {
     let (mut calls, mut model_ms, mut fresh, mut cached, mut out, mut gestures, mut refused) = (0, 0, 0, 0, 0, 0, 0);
     let mut end = "turn limit".to_string();
     'run: for _ in 0..turns {
-        let r = match brain.ask(&msg) {
+        let r = match brain.ask(&msg, look.take().as_deref()) {
             Ok(r) => r,
             Err(e) => {
                 end = e;
@@ -73,7 +78,10 @@ fn main() {
             println!("{{\"model_ms\":{},\"in\":{},\"cached\":{},\"out\":{},\"says\":{}}}", r.ms, r.fresh_in, r.cached_in, r.out, json_str(&r.text));
         }
         msg = "RESULTS\n".to_string();
-        for (i, line) in r.text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        if r.text.lines().any(is_prose) {
+            msg += "Your sentences were skipped: gestures only.\n";
+        }
+        for (i, line) in r.text.lines().filter(|l| !l.trim().is_empty() && !is_prose(l)).enumerate() {
             let o = match parse_line(line) {
                 Ok(Action::Done(s)) => {
                     // Said before seeing the effect of the gestures above, it proves nothing.
@@ -87,7 +95,13 @@ fn main() {
                     end = format!("gave up: {s}");
                     break 'run;
                 }
-                Ok(a) => desk.act(&a),
+                Ok(a) => {
+                    // A dialog may soon cover the canvas: take the picture first.
+                    if !blind && desk.drawn && matches!(a, Action::Key(_)) {
+                        look = desk.look().ok();
+                    }
+                    desk.act(&a)
+                }
                 Err(e) => Outcome::Refused(e),
             };
             gestures += 1;
@@ -105,6 +119,19 @@ fn main() {
                 refused += 1;
                 msg += "The gestures after this one were not sent.\n";
                 break;
+            }
+        }
+        if !blind && desk.drawn {
+            match desk.look() {
+                Ok(p) => look = Some(p),
+                Err(why) => msg += &format!("No picture: {why}\n"),
+            }
+        }
+        if let Some(p) = &look {
+            looks += 1;
+            msg += "The picture shows the canvas after these strokes.\n";
+            if let Some(d) = opt("--looks") {
+                let _ = std::fs::write(std::path::Path::new(&d).join(format!("look_{stamp}_{looks}.png")), p);
             }
         }
         msg += &format!("\nNOW\n{}", desk.observe());
@@ -187,7 +214,7 @@ fn main() {
         Err(s) => (false, s),
     };
     println!(
-        "{{\"result\":\"{}\",\"bench\":\"{bench}\",\"check\":{},\"model_end\":{},\"model\":\"{}\",\"task_ms\":{task_ms},\"model_ms\":{model_ms},\"calls\":{calls},\"gestures\":{gestures},\"stopped_gestures\":{refused},\"in\":{fresh},\"cached\":{cached},\"out\":{out},\"mouse_ms\":{},\"left\":{}}}",
+        "{{\"result\":\"{}\",\"bench\":\"{bench}\",\"check\":{},\"model_end\":{},\"model\":\"{}\",\"task_ms\":{task_ms},\"model_ms\":{model_ms},\"calls\":{calls},\"gestures\":{gestures},\"stopped_gestures\":{refused},\"in\":{fresh},\"cached\":{cached},\"out\":{out},\"mouse_ms\":{},\"looks\":{looks},\"left\":{}}}",
         if bench.is_empty() { "unchecked" } else if ok { "pass" } else { "fail" },
         json_str(why), json_str(&end), brain.model(), desk.mouse_ms, json_str(&left)
     );

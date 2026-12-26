@@ -36,6 +36,8 @@ model calls, tokens, time the user's mouse is taken, confirmations asked.
 - [x] Typed-text check: re-read the field, detect no-effect and garbled typing (`hc_uia::check_typed`)
 - [x] Effect check after each gesture: Confirmed / Partial / Unverifiable / SuspectedNoop / Refused (typing, keys)
 - [x] T2 replayed by script: 3/3 pass, ~3.6 s → [results](results/2026-12-26-phase2-t2-notepad.md)
+- [x] T3 replayed by script: 10/10 pass, 1.1–2.3 s → [results](results/2026-12-26-phase2-t3-explorer.md)
+- [ ] T1 replayed by script (mouse); T2 brought from 3 to 5 runs
 - [ ] Type file names with the keyboard (a `set_value` name was ignored by a save dialog)
 - **Exit:** T1–T3 replayed by script, no model, 5/5, zero false "Confirmed".
 

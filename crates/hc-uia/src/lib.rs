@@ -142,7 +142,7 @@ const SUBMIT_ON_ENTER: &[&str] = &[
 
 /// Fields where Enter only confirms a harmless input.
 const SAFE_ENTER_FIELDS: &[&str] = &[
-    "nom", "fichier", "file", "filename", "name", "adresse", "address", "chemin", "path",
+    "nom", "fichier", "file", "filename", "name", "adresse", "adresses", "address", "chemin", "path",
     "rechercher", "recherche", "search", "find", "url", "dossier", "folder", "location",
     "emplacement",
 ];

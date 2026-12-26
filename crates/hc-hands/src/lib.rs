@@ -7,6 +7,8 @@
 pub use hc_uia::TypeCheck;
 
 #[cfg(windows)]
+pub mod shell;
+#[cfg(windows)]
 pub mod win;
 
 /// How sure we are that a gesture did what it was meant to do.
@@ -57,6 +59,20 @@ pub fn from_typecheck(tc: &TypeCheck) -> Outcome {
         TypeCheck::NoEffect => Outcome::SuspectedNoop("field unchanged".into()),
         TypeCheck::Unverifiable => Outcome::Unverifiable("field not readable".into()),
     }
+}
+
+/// `file:///` URL the Windows shell reports for a local folder (`C:\Windows\Web`).
+/// Letters and digits of any alphabet are kept, as the shell does; a few ASCII signs are escaped.
+pub fn file_url(path: &str) -> String {
+    let mut out = String::from("file:///");
+    for c in path.trim_end_matches('\\').chars() {
+        match c {
+            '\\' => out.push('/'),
+            ' ' | '%' | '#' | '{' | '}' | '^' | '`' | '[' | ']' => out.push_str(&format!("%{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// UTF-16 units to send for `text`, one character at a time.
@@ -113,6 +129,13 @@ pub fn parse_chord(s: &str) -> Option<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_urls() {
+        assert_eq!(file_url(r"C:\Windows\Web"), "file:///C:/Windows/Web");
+        assert_eq!(file_url(r"E:\Projets IA\"), "file:///E:/Projets%20IA");
+        assert_ne!(file_url(r"C:\Windows\Web"), file_url(r"C:\Windows\Media"));
+    }
 
     #[test]
     fn typing_grades() {

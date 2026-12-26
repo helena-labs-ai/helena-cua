@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+- `hc_t3`: File Explorer task by script, proved by the shell's own window list; 10/10.
+- Address bar (`Barre d'adresses`) counted as a safe Enter field.
+
 ## 0.0.2 — 2026-12-26
 - `hc-tiles`: DXGI dirty/move rectangles → 32 px tiles of one window, merged into regions.
 - `hc-uia` + `hc_focus`: read-only UIA probe (focused element, field values of a background window);

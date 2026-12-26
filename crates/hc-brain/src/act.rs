@@ -9,8 +9,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, SendMessageTimeoutW, GA_ROOT, SMTO_ABORTIFHUNG};
 
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
@@ -32,13 +33,15 @@ impl Desk {
         let Some((h, app)) = self.front() else {
             return Outcome::Refused("the front window is not one we opened".into());
         };
+        let replace = std::mem::take(&mut self.all_selected);
         match a {
             Action::Key(k) => {
+                self.all_selected = matches!(k.as_str(), "ctrl+a" | "ctrl+l");
                 // Undo and redo change the drawing too: a new picture is due.
                 self.drawn |= app == App::Paint && matches!(k.as_str(), "ctrl+z" | "ctrl+y");
                 self.key(h, app, k)
             }
-            Action::Type(t) => self.type_in(h, t),
+            Action::Type(t) => self.type_in(h, t, replace),
             Action::Press(n) => self.press(h, *n),
             Action::Stroke(p) => self.stroke(h, app, p),
             _ => Outcome::Refused("not a gesture".into()),
@@ -78,7 +81,18 @@ impl Desk {
                 };
                 // Not running yet, it may restore an old file: a second launch adds an untitled tab.
                 start("notepad");
-                if !wait_until(MS(4000), &mut find) {
+                // Such a window, there for 700 ms without an untitled tab, will not get one by itself.
+                let mut restored: Option<Instant> = None;
+                wait_until(MS(4000), || {
+                    if find() {
+                        return true;
+                    }
+                    if find_window("Bloc-notes").or_else(|| find_window("Notepad")).is_some_and(|(h, _)| class(h) == "Notepad") {
+                        return restored.get_or_insert_with(Instant::now).elapsed() >= MS(700);
+                    }
+                    false
+                });
+                if !find() {
                     start("notepad");
                     wait_until(MS(6000), &mut find);
                 }
@@ -165,7 +179,7 @@ impl Desk {
         }
         chord(&parse_chord(k).expect("every listed key parses"));
         let strong = ["ctrl+s", "ctrl+shift+s", "ctrl+l", "enter"].contains(&k);
-        let changed = wait_until(MS(if strong { 3000 } else { 300 }), || self.state() != before);
+        let changed = wait_until(MS(if strong { 3000 } else if k == "ctrl+a" { 40 } else { 300 }), || self.state() != before);
         if changed && strong {
             // Let a dialog open or close, or a folder load, before the next gesture.
             let mut last = self.state();
@@ -207,7 +221,64 @@ impl Desk {
         v.replace("\r\n", "\n").replace('\r', "\n")
     }
 
-    fn type_in(&mut self, h: HWND, text: &str) -> Outcome {
+    /// Put the whole text at the caret of a classic edit control with one message: same effect as
+    /// typing (the selection is replaced, undo works), clipboard untouched. `None` = nothing was
+    /// changed, type it instead.
+    fn insert(&self, h: HWND, text: &str) -> Option<Outcome> {
+        const EM_REPLACESEL: u32 = 0x00C2;
+        let el = unsafe { self.uia.auto.GetFocusedElement() }.ok()?;
+        let field = unsafe { el.CurrentNativeWindowHandle() }.ok()?;
+        let kind = class(field);
+        if field.0.is_null() || !(kind == "Edit" || kind.starts_with("RichEdit")) || unsafe { GetAncestor(field, GA_ROOT) } != h {
+            return None;
+        }
+        let e = describe(&el);
+        if !e.role.is_text_input() || e.read_only || e.is_password || foreground() != h {
+            return None;
+        }
+        let value = || describe(&el).value.map(|v| v.replace("\r\n", "\n").replace('\r', "\n"));
+        let before = value()?;
+        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        unsafe {
+            SendMessageTimeoutW(field, EM_REPLACESEL, WPARAM(1), LPARAM(wide.as_ptr() as isize), SMTO_ABORTIFHUNG, 2000, None);
+        }
+        let mut after = String::new();
+        let landed = wait_until(MS(600), || {
+            after = value().unwrap_or_default();
+            after == text || check_typed(text, Some(&before), Some(&after)) == TypeCheck::Landed
+        });
+        let what = if e.role == Role::Document { "document" } else { "field" };
+        let holds = format!("{what} holds {:?}", short(&after, 200));
+        if landed {
+            Some(Outcome::Confirmed(holds))
+        } else if after == before {
+            None
+        } else {
+            Some(Outcome::Partial(holds))
+        }
+    }
+
+    /// Same idea for a modern field, which can only be replaced as a whole.
+    fn set_value(&self, text: &str) -> Option<Outcome> {
+        let before = self.value();
+        unsafe {
+            let el = self.uia.auto.GetFocusedElement().ok()?;
+            let p = el.GetCurrentPattern(UIA_ValuePatternId).ok()?.cast::<IUIAutomationValuePattern>().ok()?;
+            p.SetValue(&windows::core::BSTR::from(text)).ok()?;
+        }
+        if wait_until(MS(400), || self.value() == text) {
+            return Some(Outcome::Confirmed(format!("field holds {:?}", short(text, 200))));
+        }
+        let after = self.value();
+        (after != before).then(|| Outcome::Partial(format!("field holds {:?}", short(&after, 200))))
+    }
+
+    fn type_in(&mut self, h: HWND, text: &str, replace: bool) -> Outcome {
+        if !self.slow_typing {
+            if let Some(o) = self.insert(h, text) {
+                return o;
+            }
+        }
         // A window still loading can take the focus back: ask for 250 ms of stable focus.
         let mut since: Option<Instant> = None;
         let stable = wait_until(MS(2000), || {
@@ -223,6 +294,11 @@ impl Desk {
         let before = self.value();
         if self.uia.focused().is_some_and(|e| e.role == Role::Document) {
             return self.type_document(h, text, before);
+        }
+        if !self.slow_typing && (replace || before.is_empty()) {
+            if let Some(o) = self.set_value(text) {
+                return o;
+            }
         }
         for c in text.chars() {
             if !self.writable(h) {

@@ -122,3 +122,30 @@ fn only_sentences_are_skipped() {
         assert!(!is_prose(l), "{l:?} was skipped");
     }
 }
+
+#[test]
+fn lines_come_out_while_the_model_writes() {
+    let part = |t: &str| serde_json::json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}});
+    let whole = serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "open notepad\ntype C:\\a.txt"}]}});
+    let end = serde_json::json!({"type": "result", "is_error": false, "usage": {"output_tokens": 9}});
+    let mut s = claude::Stream::default();
+    s.feed(&part("open note")).unwrap();
+    assert_eq!(s.line(), None);
+    s.feed(&part("pad\ntype C:\\a")).unwrap();
+    assert_eq!(s.line().as_deref(), Some("open notepad"));
+    // Half a path must never be typed.
+    assert_eq!(s.line(), None);
+    s.feed(&part(".txt")).unwrap();
+    s.feed(&whole).unwrap();
+    assert_eq!(s.line(), None);
+    s.feed(&end).unwrap();
+    assert_eq!(s.line().as_deref(), Some("type C:\\a.txt"));
+    assert_eq!((s.line(), s.finished, s.reply.out), (None, true, 9));
+    // Without partial events, everything comes at the end, once.
+    let mut s = claude::Stream::default();
+    s.feed(&whole).unwrap();
+    assert_eq!(s.line(), None);
+    s.feed(&end).unwrap();
+    assert_eq!((s.line().as_deref(), s.line().as_deref(), s.line()), (Some("open notepad"), Some("type C:\\a.txt"), None));
+    assert!(claude::Stream::default().feed(&serde_json::json!({"type": "result", "is_error": true})).is_err());
+}

@@ -73,6 +73,10 @@ pub struct Desk {
     pub mouse_ms: u128,
     /// Strokes were sent since the last picture.
     pub drawn: bool,
+    /// The last gesture selected the whole field: typing replaces it.
+    pub(crate) all_selected: bool,
+    /// Key by key only, as before 26/12 (for measuring).
+    pub slow_typing: bool,
     ids: HashMap<String, usize>,
     pub(crate) keys: Vec<String>,
     seen: HashMap<isize, Vec<String>>,
@@ -102,7 +106,7 @@ impl Desk {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Desk {
         let uia = Uia::new().expect("UI Automation");
-        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, ids: HashMap::new(), keys: vec![], seen: HashMap::new() }
+        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, ids: HashMap::new(), keys: vec![], seen: HashMap::new() }
     }
 
     /// The front window, if it is ours or a dialog of ours.
@@ -110,6 +114,14 @@ impl Desk {
         let f = foreground();
         let owner = unsafe { GetAncestor(f, GA_ROOTOWNER) };
         self.mine.iter().find(|m| m.0 == f.0 as isize || m.0 == owner.0 as isize).map(|m| (f, m.1))
+    }
+
+    /// One of our main windows is back in front, no dialog left open.
+    pub fn settled(&self) -> bool {
+        wait_until(Duration::from_millis(500), || {
+            let f = foreground();
+            class(f) != "#32770" && self.mine.iter().any(|m| m.0 == f.0 as isize)
+        })
     }
 
     /// Visible, enabled, named controls, each with a number that stays the same all run long.

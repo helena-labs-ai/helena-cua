@@ -6,7 +6,7 @@
 //! hc_run --task "..."            leaves its windows open at the end
 //! hc_run --bench t1|t2|t3|t4|t5  fixed task, result checked without asking the model, cleaned up
 //! options: --model NAME (sonnet, deepseek-flash...), --think (DeepSeek only), --turns N, --quiet (no dialogue), --keep (keep the bench file),
-//! --blind (never show the model its drawing), --looks DIR (keep the pictures it was shown)
+//! --slow-typing (key by key, to compare), --blind (never show the model its drawing), --looks DIR (keep the pictures it was shown)
 
 #[cfg(windows)]
 fn main() {
@@ -64,6 +64,7 @@ fn main() {
     let home = mouse::cursor();
     let old_paint = paints();
     let mut desk = Desk::new();
+    desk.slow_typing = flag("--slow-typing");
     let t0 = Instant::now();
     let blind = flag("--blind");
     let system = if blind { SYSTEM.to_string() } else { format!("{SYSTEM}{LOOK}") };
@@ -77,49 +78,65 @@ fn main() {
     let mut msg = format!("TASK: {task}\n\n{}", desk.observe());
     let (mut calls, mut model_ms, mut fresh, mut cached, mut out, mut gestures, mut refused) = (0, 0, 0, 0, 0, 0, 0);
     let mut end = "turn limit".to_string();
+    let mut task_ms = 0;
     'run: for _ in 0..turns {
-        let r = match brain.ask(&msg, look.take().as_deref()) {
-            Ok(r) => r,
-            Err(e) => {
-                end = e;
-                break;
-            }
-        };
-        calls += 1;
-        model_ms += r.ms;
-        fresh += r.fresh_in;
-        cached += r.cached_in;
-        out += r.out;
-        if !quiet {
-            println!("{{\"model_ms\":{},\"in\":{},\"cached\":{},\"out\":{},\"says\":{}}}", r.ms, r.fresh_in, r.cached_in, r.out, json_str(&r.text));
+        if let Err(e) = brain.send(&msg, look.take().as_deref()) {
+            end = e;
+            break;
         }
         msg = "RESULTS\n".to_string();
-        if r.text.lines().any(is_prose) {
-            msg += "Your sentences were skipped: gestures only.\n";
-        }
-        for (i, line) in r.text.lines().filter(|l| !l.trim().is_empty() && !is_prose(l)).enumerate() {
-            let o = match parse_line(line) {
+        let (mut prose, mut over) = (false, false);
+        // Has every gesture of this reply visibly worked, the last one included?
+        let (mut sent, mut sure, mut last_ok) = (0, true, false);
+        // Each line is played as soon as it is written, while the model writes the next one.
+        loop {
+            let line = match brain.line() {
+                Ok(Some(l)) => l,
+                Ok(None) => break,
+                Err(e) => {
+                    end = e;
+                    break 'run;
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if is_prose(&line) {
+                prose = true;
+                continue;
+            }
+            let (mut select, mut pause) = (false, false);
+            let o = match parse_line(&line) {
                 Ok(Action::Done(s)) => {
-                    // Said before seeing the effect of the gestures above, it proves nothing.
-                    if i == 0 {
+                    // Said in advance, it only counts if every effect was read back since.
+                    if sent == 0 || (sure && last_ok && !desk.drawn && look.is_none() && desk.settled()) {
                         end = format!("done: {s}");
-                        break 'run;
+                        over = true;
+                        break;
                     }
                     Outcome::Refused("look at the results first, then say done alone".into())
                 }
                 Ok(Action::Fail(s)) => {
                     end = format!("gave up: {s}");
-                    break 'run;
+                    over = true;
+                    break;
                 }
                 Ok(a) => {
                     // A dialog may soon cover the canvas: take the picture first.
                     if !blind && desk.drawn && matches!(a, Action::Key(_)) {
                         look = desk.look().ok();
                     }
+                    select = matches!(&a, Action::Key(k) if k == "ctrl+a");
+                    pause = matches!(a, Action::Wait(_));
                     desk.act(&a)
                 }
                 Err(e) => Outcome::Refused(e),
             };
+            sent += 1;
+            if !pause {
+                last_ok = matches!(o, Outcome::Confirmed(_));
+                sure &= last_ok || select;
+            }
             gestures += 1;
             guarded |= line.trim_start().starts_with("press") && o.detail().contains("already exists");
             let shown: String = line.chars().take(80).collect();
@@ -130,13 +147,40 @@ fn main() {
             // The person took the mouse back: stop, do not let the model fight for it.
             if o.detail().contains("someone") {
                 end = format!("stopped: {}", o.detail());
-                break 'run;
+                over = true;
+                break;
             }
             if !matches!(o, Outcome::Confirmed(_) | Outcome::Unverifiable(_)) {
                 refused += 1;
                 msg += "The gestures after this one were not sent.\n";
                 break;
             }
+        }
+        if over {
+            task_ms = t0.elapsed().as_millis();
+        }
+        match brain.finish() {
+            Ok(r) => {
+                calls += 1;
+                model_ms += r.ms;
+                fresh += r.fresh_in;
+                cached += r.cached_in;
+                out += r.out;
+                if !quiet {
+                    println!("{{\"model_ms\":{},\"in\":{},\"cached\":{},\"out\":{},\"says\":{}}}", r.ms, r.fresh_in, r.cached_in, r.out, json_str(&r.text));
+                }
+            }
+            Err(e) if !over => {
+                end = e;
+                break;
+            }
+            Err(_) => {}
+        }
+        if over {
+            break;
+        }
+        if prose {
+            msg += "Your sentences were skipped: gestures only.\n";
         }
         if !blind && desk.drawn {
             match desk.look() {
@@ -153,7 +197,9 @@ fn main() {
         }
         msg += &format!("\nNOW\n{}", desk.observe());
     }
-    let task_ms = t0.elapsed().as_millis();
+    if task_ms == 0 {
+        task_ms = t0.elapsed().as_millis();
+    }
     if desk.mouse_ms > 0 {
         mouse::move_to(home.0, home.1);
     }

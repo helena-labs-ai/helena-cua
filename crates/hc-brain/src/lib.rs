@@ -1,6 +1,7 @@
 //! hc-brain — the model picks gestures in a tiny line language; this half (pure logic, tested
 //! anywhere) parses them and holds the rules that do not depend on the model's good will.
 
+use std::collections::VecDeque;
 use hc_uia::{decide, words, Element, Key, Role, Verdict};
 
 #[cfg(windows)]
@@ -14,29 +15,48 @@ pub mod desk;
 /// Whichever model drives: `deepseek-*` goes to the DeepSeek API, anything else to Claude Code.
 pub enum Driver {
     Claude(claude::Brain),
-    DeepSeek(deepseek::Chat),
+    DeepSeek(deepseek::Chat, claude::Reply, VecDeque<String>),
 }
 
 impl Driver {
     pub fn start(model: &str, system: &str, think: bool) -> Result<Driver, String> {
         if model.starts_with("deepseek") {
-            return deepseek::Chat::start(model, system, think).map(Driver::DeepSeek);
+            return deepseek::Chat::start(model, system, think).map(|c| Driver::DeepSeek(c, claude::Reply::default(), VecDeque::new()));
         }
         claude::Brain::start(model, system).map(Driver::Claude).map_err(|e| format!("claude: {e}"))
     }
 
-    /// `look`: a PNG shown with the text.
-    pub fn ask(&mut self, text: &str, look: Option<&[u8]>) -> Result<claude::Reply, String> {
+    /// `look`: a PNG shown with the text. Then take the answer with `line` and `finish`.
+    pub fn send(&mut self, text: &str, look: Option<&[u8]>) -> Result<(), String> {
         match self {
-            Driver::Claude(b) => b.ask(text, look),
-            Driver::DeepSeek(c) => c.ask(text, look),
+            Driver::Claude(b) => b.send(text, look),
+            Driver::DeepSeek(c, r, left) => {
+                *r = c.ask(text, look)?;
+                *left = r.text.lines().map(String::from).collect();
+                Ok(())
+            }
+        }
+    }
+
+    /// Next line of the answer: with Claude, while the rest is still being written.
+    pub fn line(&mut self) -> Result<Option<String>, String> {
+        match self {
+            Driver::Claude(b) => b.line(),
+            Driver::DeepSeek(_, _, left) => Ok(left.pop_front()),
+        }
+    }
+
+    pub fn finish(&mut self) -> Result<claude::Reply, String> {
+        match self {
+            Driver::Claude(b) => b.finish(),
+            Driver::DeepSeek(_, r, _) => Ok(r.clone()),
         }
     }
 
     pub fn model(&self) -> &str {
         match self {
             Driver::Claude(b) => &b.model,
-            Driver::DeepSeek(c) => &c.model,
+            Driver::DeepSeek(c, ..) => &c.model,
         }
     }
 }

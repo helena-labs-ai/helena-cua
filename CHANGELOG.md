@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Faster, same model: Notepad 7.6 -> 2.5 s, Explorer 4.0 -> 2.4 s, Paint 15.7 -> 12.5 s. Text inserted at
+  once, gestures played while the model writes, checked `done` in the same reply
+  ([measures](docs/results/2026-12-26-speed.md)).
 - Guard: saving never overwrites. The Save button and Space on it are now checked like Enter, the file
   name is read again just before, the extension added by the dialog is taken into account (`note` when
   `note.txt` exists), and a name without its full path is refused.

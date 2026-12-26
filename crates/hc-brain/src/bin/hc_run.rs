@@ -1,0 +1,199 @@
+//! hc_run — a model does a task on this PC: it picks the gestures, the guard filters them, every
+//! effect is read back and reported to it.
+//!
+//! WARNING: sends REAL keyboard and mouse input. Esc twice stops everything.
+//!
+//! hc_run --task "..."            leaves its windows open at the end
+//! hc_run --bench t1|t2|t3        fixed task, result checked without asking the model, cleaned up
+//! options: --model NAME, --turns N, --quiet (no dialogue), --keep (keep the bench file)
+
+#[cfg(windows)]
+fn main() {
+    use hc_brain::{claude::Brain, desk::*, parse_line, Action, App, SYSTEM};
+    use hc_hands::{file_url, mouse, shell::*, sun, win::*, Outcome};
+    use hc_uia::json_str;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let flag = |k: &str| args.iter().any(|a| a == k);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let bench = opt("--bench").unwrap_or_default();
+    let tmp = std::env::temp_dir();
+    const LINE: &str = "helena-cua bench ok";
+    const FOLDER: &str = "C:\\Windows\\Web";
+    let path = match bench.as_str() {
+        "t1" => tmp.join(format!("hc_bench_sun_{stamp}.png")),
+        _ => tmp.join(format!("hc_bench_note_{stamp}.txt")),
+    };
+    let task = match bench.as_str() {
+        "t1" => format!("In Paint, draw a sun: an orange outline circle filled with yellow, with 8 separate orange rays around it that do not touch the circle. Save it as {}", path.display()),
+        "t2" => format!("In Notepad, write exactly this line: {LINE}\nSave it as {}", path.display()),
+        "t3" => format!("Open the folder {FOLDER} in File Explorer."),
+        "" => opt("--task").unwrap_or_default(),
+        b => panic!("unknown bench {b}"),
+    };
+    if task.is_empty() {
+        eprintln!("usage: hc_run --task \"...\" | --bench t1|t2|t3");
+        std::process::exit(2);
+    }
+    let turns: usize = opt("--turns").and_then(|s| s.parse().ok()).unwrap_or(12);
+    let quiet = flag("--quiet");
+
+    mouse::real_pixels();
+    watch_double_esc();
+    let home = mouse::cursor();
+    let old_paint = paints();
+    let mut desk = Desk::new();
+    let t0 = Instant::now();
+    let mut brain = Brain::start(&opt("--model").unwrap_or("sonnet".into()), SYSTEM).expect("claude not found");
+
+    let mut msg = format!("TASK: {task}\n\n{}", desk.observe());
+    let (mut calls, mut model_ms, mut fresh, mut cached, mut out, mut gestures, mut refused) = (0, 0, 0, 0, 0, 0, 0);
+    let mut end = "turn limit".to_string();
+    'run: for _ in 0..turns {
+        let r = match brain.ask(&msg) {
+            Ok(r) => r,
+            Err(e) => {
+                end = e;
+                break;
+            }
+        };
+        calls += 1;
+        model_ms += r.ms;
+        fresh += r.fresh_in;
+        cached += r.cached_in;
+        out += r.out;
+        if !quiet {
+            println!("{{\"model_ms\":{},\"in\":{},\"cached\":{},\"out\":{},\"says\":{}}}", r.ms, r.fresh_in, r.cached_in, r.out, json_str(&r.text));
+        }
+        msg = "RESULTS\n".to_string();
+        for (i, line) in r.text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let o = match parse_line(line) {
+                Ok(Action::Done(s)) => {
+                    // Said before seeing the effect of the gestures above, it proves nothing.
+                    if i == 0 {
+                        end = format!("done: {s}");
+                        break 'run;
+                    }
+                    Outcome::Refused("look at the results first, then say done alone".into())
+                }
+                Ok(Action::Fail(s)) => {
+                    end = format!("gave up: {s}");
+                    break 'run;
+                }
+                Ok(a) => desk.act(&a),
+                Err(e) => Outcome::Refused(e),
+            };
+            gestures += 1;
+            let shown: String = line.chars().take(80).collect();
+            if !quiet {
+                println!("{{\"gesture\":{},\"outcome\":\"{}\",\"detail\":{},\"at_ms\":{}}}", json_str(&shown), o.kind(), json_str(o.detail()), t0.elapsed().as_millis());
+            }
+            msg += &format!("{shown} -> {}: {}\n", o.kind(), o.detail());
+            // The person took the mouse back: stop, do not let the model fight for it.
+            if o.detail().contains("someone") {
+                end = format!("stopped: {}", o.detail());
+                break 'run;
+            }
+            if !matches!(o, Outcome::Confirmed(_) | Outcome::Unverifiable(_)) {
+                refused += 1;
+                msg += "The gestures after this one were not sent.\n";
+                break;
+            }
+        }
+        msg += &format!("\nNOW\n{}", desk.observe());
+    }
+    let task_ms = t0.elapsed().as_millis();
+    if desk.mouse_ms > 0 {
+        mouse::move_to(home.0, home.1);
+    }
+
+    // The verdict never relies on what the model says.
+    let raw = desk.mine.first().map_or(0, |m| m.0);
+    let h = HWND(raw as *mut _);
+    let secs = Duration::from_secs;
+    let verdict: Result<String, String> = match bench.as_str() {
+        "t1" => {
+            let mut pic = None;
+            wait_until(secs(3), || {
+                pic = mouse::load_picture(&path).ok();
+                pic.is_some()
+            });
+            pic.map_or(Err("no readable PNG".into()), |p| sun::looks_like_sun(&p, 8))
+        }
+        "t2" => match std::fs::read_to_string(&path) {
+            Ok(s) if s.trim_start_matches('\u{feff}').trim_end() == LINE => Ok("the file holds the line".into()),
+            Ok(s) => Err(format!("the file holds {s:?}")),
+            Err(_) => Err("no file".into()),
+        },
+        "t3" => {
+            let url = explorer_windows().into_iter().find(|w| w.0 == raw).map(|w| w.1).unwrap_or_default();
+            if url.eq_ignore_ascii_case(&file_url(FOLDER)) { Ok(url) } else { Err(format!("window shows {url:?}")) }
+        }
+        _ => Err("free task: not checked".into()),
+    };
+
+    // Bench only: close what this run opened, nothing else.
+    let mut left = String::new();
+    if !bench.is_empty() && raw != 0 {
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+        match desk.mine[0].1 {
+            App::Explorer => close_window(h),
+            App::Notepad => {
+                let ours = title(h).contains(&stem)
+                    || (bring_front(h) && desk.uia.focused().and_then(|e| e.value).is_some_and(|v| v.trim().is_empty() || v.contains("helena-cua")));
+                if ours && bring_front(h) {
+                    if !title(h).contains(&stem) {
+                        chord(&[0x11, 0x41]);
+                        chord(&[0x08]);
+                    }
+                    let was = title(h);
+                    chord(&[0x11, 0x57]);
+                    if !wait_until(secs(3), || !exists(h) || title(h) != was) {
+                        left = "Notepad tab".into();
+                    }
+                } else {
+                    left = "Notepad tab, not recognised as ours".into();
+                }
+            }
+            App::Paint => {
+                let pid = |w: isize| {
+                    let mut p = 0u32;
+                    unsafe { GetWindowThreadProcessId(HWND(w as *mut _), Some(&mut p)) };
+                    p
+                };
+                let p = pid(raw);
+                close_window(h);
+                if !wait_until(secs(3), || !exists(h)) && p != 0 && old_paint.iter().all(|&w| pid(w) != p) {
+                    let _ = std::process::Command::new("taskkill").args(["/f", "/pid", &p.to_string()]).output();
+                }
+            }
+        }
+        if desk.mine[0].1 != App::Notepad && !wait_until(secs(3), || !exists(h)) {
+            left = "window still open".into();
+        }
+    }
+    if !flag("--keep") && !bench.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    }
+    let (ok, why) = match &verdict {
+        Ok(s) => (true, s),
+        Err(s) => (false, s),
+    };
+    println!(
+        "{{\"result\":\"{}\",\"bench\":\"{bench}\",\"check\":{},\"model_end\":{},\"model\":\"{}\",\"task_ms\":{task_ms},\"model_ms\":{model_ms},\"calls\":{calls},\"gestures\":{gestures},\"stopped_gestures\":{refused},\"in\":{fresh},\"cached\":{cached},\"out\":{out},\"mouse_ms\":{},\"left\":{}}}",
+        if bench.is_empty() { "unchecked" } else if ok { "pass" } else { "fail" },
+        json_str(why), json_str(&end), brain.model, desk.mouse_ms, json_str(&left)
+    );
+    drop(brain);
+    std::process::exit(if ok || bench.is_empty() { 0 } else { 1 });
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("hc_run sends real input and only runs on Windows.");
+    std::process::exit(2);
+}

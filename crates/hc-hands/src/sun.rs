@@ -104,6 +104,51 @@ pub fn check(p: &Picture, outer: f64) -> Result<String, String> {
     Ok(format!("circle, {RAYS} rays and yellow disc found, {w}x{h} px, zoom {scale:.2}"))
 }
 
+/// Is there a sun, whoever drew it? A solid yellow disc, a white sky (no leaked fill), and at
+/// least `rays` separate strokes met when walking around the disc at some distance.
+pub fn looks_like_sun(p: &Picture, rays: usize) -> Result<String, String> {
+    let yellow = |c: (u8, u8, u8)| c.0 > 200 && c.1 > 170 && c.2 < 130;
+    let (mut n, mut sx, mut sy) = (0usize, 0f64, 0f64);
+    for y in 0..p.h {
+        for x in 0..p.w {
+            if p.rgb(x as f64, y as f64).is_some_and(yellow) {
+                n += 1;
+                sx += x as f64;
+                sy += y as f64;
+            }
+        }
+    }
+    if n < 1500 {
+        return Err(format!("only {n} yellow pixels"));
+    }
+    if n * 2 > p.w * p.h {
+        return Err("yellow covers most of the picture: the fill leaked".into());
+    }
+    let (cx, cy, r) = (sx / n as f64, sy / n as f64, (n as f64 / PI).sqrt());
+    let around = |d: f64| (0..720).map(move |i| (i as f64 * PI / 360.0).sin_cos()).map(move |(s, c)| (cx + d * c, cy + d * s));
+    for k in 1..=7 {
+        let bad = around(r * k as f64 / 10.0).filter(|&(x, y)| !p.rgb(x, y).is_some_and(yellow)).count();
+        if bad > 36 {
+            return Err(format!("disc not solid yellow at {k}0 % of its radius"));
+        }
+    }
+    let runs: Vec<usize> = (22..=60)
+        .map(|k| {
+            let ring: Vec<bool> = around(r * k as f64 / 20.0).map(|(x, y)| p.ink(x, y)).collect();
+            if ring.iter().filter(|b| **b).count() > 432 {
+                return 0;
+            }
+            (0..720).filter(|&i| ring[i] && !ring[(i + 719) % 720]).count()
+        })
+        .collect();
+    // Three distances in a row: the rough edge of the circle alone also looks like short runs.
+    let best = runs.windows(3).filter_map(|w| w.iter().min()).max().copied().unwrap_or(0);
+    if best < rays {
+        return Err(format!("{best} rays seen, {rays} wanted"));
+    }
+    Ok(format!("yellow disc of radius {r:.0} px and {best} rays"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +189,16 @@ mod tests {
     #[test]
     fn full_sun_passes() {
         check(&draw(&plan(150.0), true, false), 150.0).unwrap();
+    }
+
+    #[test]
+    fn free_sun_check() {
+        let all = plan(150.0);
+        assert!(looks_like_sun(&draw(&all, true, false), 8).unwrap().contains("8 rays"));
+        assert!(looks_like_sun(&draw(&all[..6], true, false), 6).unwrap_err().contains("5 rays"));
+        assert!(looks_like_sun(&draw(&all[..1], true, false), 6).is_err());
+        assert!(looks_like_sun(&draw(&all, false, false), 6).unwrap_err().contains("yellow pixels"));
+        assert!(looks_like_sun(&draw(&all, true, true), 6).unwrap_err().contains("leaked"));
     }
 
     #[test]

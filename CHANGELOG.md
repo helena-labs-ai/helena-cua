@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- `hc-brain` + `hc_run`: a model picks the gestures from a text view of the window, behind a guard;
+  15/15 on the three bench tasks, refusals and double Esc tried for real.
+- `hc_t2`: opens a fresh tab even when Notepad restores an old file.
+- CI runs the tests, not only the build.
 - `hc_t3`: File Explorer task by script, proved by the shell's own window list; 10/10.
 - Address bar (`Barre d'adresses`) counted as a safe Enter field.
 

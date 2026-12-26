@@ -86,6 +86,20 @@ pub fn drag(h: HWND, pts: &[(i32, i32)]) -> Result<(), String> {
     r
 }
 
+/// Emergency stop: release the left button (if held) and every modifier.
+pub fn release_all() {
+    if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+        send(MOUSEEVENTF_LEFTUP, 0, 0);
+    }
+    for vk in [VK_CONTROL, VK_SHIFT, VK_MENU] {
+        let ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 };
+        let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+        unsafe {
+            SendInput(&[i], size_of::<INPUT>() as i32);
+        }
+    }
+}
+
 pub fn click(h: HWND, x: i32, y: i32) -> Result<(), String> {
     drag(h, &[(x, y)])
 }

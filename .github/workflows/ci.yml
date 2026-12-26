@@ -7,3 +7,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --workspace --release --locked
+      - run: cargo test --workspace --release --locked

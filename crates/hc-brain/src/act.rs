@@ -1,0 +1,322 @@
+//! Windows half, hands: each gesture passes the guard, is sent, then its effect is read back.
+
+use crate::desk::{class, now, paints, short, Desk, OWN_ESC};
+use crate::{diff, may_enter, may_press, Action, App, Place};
+use hc_hands::{mouse, parse_chord, shell, win::*, Outcome};
+use hc_uia::{check_typed, decide, win::{describe, find_window}, Element, Key, Role, TypeCheck, Verdict};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::Accessibility::*;
+
+const MS: fn(u64) -> Duration = Duration::from_millis;
+
+fn start(cmd: &str) {
+    let _ = Command::new("cmd").args(["/c", "start", "", cmd])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+impl Desk {
+    pub fn act(&mut self, a: &Action) -> Outcome {
+        match a {
+            Action::Open(app) => return self.open(*app),
+            Action::Wait(ms) => {
+                std::thread::sleep(MS(*ms));
+                return Outcome::Unverifiable("waited".into());
+            }
+            _ => {}
+        }
+        let Some((h, app)) = self.front() else {
+            return Outcome::Refused("the front window is not one we opened".into());
+        };
+        match a {
+            Action::Key(k) => self.key(h, app, k),
+            Action::Type(t) => self.type_in(h, t),
+            Action::Press(n) => self.press(h, *n),
+            Action::Stroke(p) => self.stroke(h, app, p),
+            _ => Outcome::Refused("not a gesture".into()),
+        }
+    }
+
+    fn open(&mut self, app: App) -> Outcome {
+        if self.mine.iter().any(|m| m.1 == app) {
+            return Outcome::Refused("already opened in this run".into());
+        }
+        let explorers = || shell::explorer_windows().iter().map(|w| w.0).collect::<Vec<isize>>();
+        let mut raw = 0isize;
+        match app {
+            App::Paint => {
+                let old = paints();
+                start("mspaint");
+                wait_until(MS(12000), || {
+                    raw = paints().into_iter().find(|w| !old.contains(w)).unwrap_or(0);
+                    raw != 0
+                });
+            }
+            App::Explorer => {
+                let old = explorers();
+                start("explorer");
+                wait_until(MS(10000), || {
+                    raw = explorers().into_iter().find(|w| !old.contains(w)).unwrap_or(0);
+                    raw != 0
+                });
+            }
+            App::Notepad => {
+                let mut find = || {
+                    raw = ["Sans titre", "Untitled"].iter()
+                        .filter_map(|p| find_window(p))
+                        .find(|(_, t)| t.contains("Bloc-notes") || t.contains("Notepad"))
+                        .map_or(0, |(h, _)| h.0 as isize);
+                    raw != 0
+                };
+                // Not running yet, it may restore an old file: a second launch adds an untitled tab.
+                start("notepad");
+                if !wait_until(MS(4000), &mut find) {
+                    start("notepad");
+                    wait_until(MS(6000), &mut find);
+                }
+            }
+        }
+        if raw == 0 {
+            return Outcome::SuspectedNoop("no new window".into());
+        }
+        let h = HWND(raw as *mut _);
+        if !bring_front(h) {
+            return Outcome::Refused("the new window did not come to the front".into());
+        }
+        let ready = match app {
+            App::Notepad => wait_until(MS(4000), || {
+                let empty = |e: Element| e.role.is_text_input() && e.value.is_some_and(|v| v.trim().is_empty());
+                foreground() == h && self.uia.focused().is_some_and(empty)
+            }),
+            App::Paint => {
+                let mut last = RECT::default();
+                wait_until(MS(8000), || {
+                    let r = self.canvas(h).unwrap_or_default();
+                    let ok = r.right - r.left > 100 && r == last;
+                    last = r;
+                    std::thread::sleep(MS(150));
+                    ok
+                })
+            }
+            App::Explorer => {
+                std::thread::sleep(MS(400));
+                true
+            }
+        };
+        if !ready {
+            return Outcome::Refused("the new window is not empty or not ready".into());
+        }
+        self.mine.push((raw, app));
+        Outcome::Confirmed(format!("new window {:?}", title(h)))
+    }
+
+    fn writable(&self, h: HWND) -> bool {
+        let ok = |e: Element| e.role.is_text_input() && !e.read_only && !e.is_password;
+        foreground() == h && self.uia.focused().is_some_and(ok)
+    }
+
+    /// Everything a key can visibly change, in one comparable string.
+    fn state(&self) -> String {
+        let f = foreground();
+        let e = self.uia.focused().map(|e| format!("{:?} {} {} {:?}", e.role, e.automation_id, e.name, e.value));
+        format!("{} {} {}", f.0 as isize, title(f), e.unwrap_or_default())
+    }
+
+    fn key(&mut self, h: HWND, app: App, k: &str) -> Outcome {
+        let focus = self.uia.focused();
+        let place = match (class(h).as_str(), app) {
+            ("#32770", _) => Place::Dialog,
+            (_, App::Explorer) => Place::Explorer,
+            _ => Place::Other,
+        };
+        match k {
+            "enter" => {
+                let r = may_enter(focus.as_ref(), place, |v| Path::new(v).is_dir(), |v| Path::new(v).exists());
+                if let Err(why) = r {
+                    return Outcome::Refused(why);
+                }
+            }
+            "space" => match decide(Key::Space, focus.as_ref()) {
+                Verdict::Allow(_) => {}
+                v => return Outcome::Refused(format!("needs a person: {}", v.reason())),
+            },
+            // Outside a text field these two delete files or objects.
+            "backspace" | "delete" if !self.writable(h) => return Outcome::Refused("only inside a text field".into()),
+            "esc" => OWN_ESC.store(now() + 200, Ordering::SeqCst),
+            _ => {}
+        }
+        let before = self.state();
+        if foreground() != h {
+            return Outcome::Refused("our window left the front".into());
+        }
+        chord(&parse_chord(k).expect("every listed key parses"));
+        let strong = ["ctrl+s", "ctrl+shift+s", "ctrl+l", "enter"].contains(&k);
+        let changed = wait_until(MS(if strong { 3000 } else { 300 }), || self.state() != before);
+        if changed && strong {
+            // Let a dialog open or close, or a folder load, before the next gesture.
+            let mut last = self.state();
+            wait_until(MS(2000), || {
+                std::thread::sleep(MS(120));
+                let s = self.state();
+                let same = s == last;
+                last = s;
+                same
+            });
+        }
+        let name = self.uia.focused().map(|e| short(&e.name, 40)).unwrap_or_default();
+        let what = format!("front {:?}, focus {name:?}", short(&title(foreground()), 80));
+        if changed || (k == "ctrl+l" && self.writable(h)) {
+            Outcome::Confirmed(what)
+        } else if strong {
+            Outcome::SuspectedNoop(format!("nothing changed: {what}"))
+        } else {
+            Outcome::Unverifiable("sent, no visible change".into())
+        }
+    }
+
+    fn value(&self) -> String {
+        let v = self.uia.focused().and_then(|e| e.value).unwrap_or_default();
+        v.replace("\r\n", "\n").replace('\r', "\n")
+    }
+
+    fn type_in(&mut self, h: HWND, text: &str) -> Outcome {
+        // A window still loading can take the focus back: ask for 250 ms of stable focus.
+        let mut since: Option<Instant> = None;
+        let stable = wait_until(MS(2000), || {
+            if !self.writable(h) {
+                since = None;
+                return false;
+            }
+            since.get_or_insert_with(Instant::now).elapsed() >= MS(250)
+        });
+        if !stable {
+            return Outcome::Refused("no writable text field has the focus".into());
+        }
+        let before = self.value();
+        if self.uia.focused().is_some_and(|e| e.role == Role::Document) {
+            return self.type_document(h, text, before);
+        }
+        for c in text.chars() {
+            if !self.writable(h) {
+                return Outcome::Partial("the field lost the focus while typing".into());
+            }
+            let _ = type_text(&c.to_string(), MS(20));
+        }
+        wait_until(MS(600), || self.value() == text);
+        let after = self.value();
+        let holds = format!("field holds {:?}", short(&after, 200));
+        if after == text || check_typed(text, Some(&before), Some(&after)) == TypeCheck::Landed {
+            Outcome::Confirmed(holds)
+        } else {
+            Outcome::Partial(holds)
+        }
+    }
+
+    /// Editor: read back after every character, undo autocorrections and late keys.
+    fn type_document(&mut self, h: HWND, text: &str, before: String) -> Outcome {
+        let mut want = before;
+        for c in text.chars() {
+            let prefix = want.clone();
+            want.push(c);
+            let mut ok = false;
+            for attempt in 1..=4u64 {
+                if !self.writable(h) {
+                    return Outcome::Partial("the document lost the focus while typing".into());
+                }
+                let _ = type_text(&c.to_string(), MS(30 * attempt));
+                ok = wait_until(MS(250), || self.value() == want);
+                let got = self.value();
+                if ok || got == want {
+                    ok = true;
+                    break;
+                }
+                let same_len = got.chars().count() == want.chars().count();
+                if got == prefix {
+                    continue;
+                } else if same_len && got.starts_with(&prefix) {
+                    chord(&[0x08]);
+                    wait_until(MS(250), || self.value() == prefix);
+                } else {
+                    if same_len && got.to_lowercase() == want.to_lowercase() {
+                        chord(&[0x11, 0x5A]);
+                        ok = wait_until(MS(300), || self.value() == want);
+                    }
+                    break;
+                }
+            }
+            if !ok {
+                return Outcome::Partial(format!("document holds {:?}", short(&self.value(), 200)));
+            }
+        }
+        Outcome::Confirmed(format!("document holds {:?}", short(&want, 200)))
+    }
+
+    fn press(&mut self, h: HWND, n: usize) -> Outcome {
+        let Some(key) = n.checked_sub(1).and_then(|i| self.keys.get(i)).cloned() else {
+            return Outcome::Refused(format!("no element #{n}"));
+        };
+        let nodes = self.nodes(h);
+        let Some(node) = nodes.iter().find(|x| x.key == key) else {
+            return Outcome::Refused(format!("#{n} is not in the front window any more"));
+        };
+        if let Err(why) = may_press(&describe(&node.el)) {
+            return Outcome::Refused(why);
+        }
+        let old: Vec<String> = nodes.iter().map(|x| x.line.clone()).collect();
+        if !activate(&node.el) {
+            return Outcome::SuspectedNoop(format!("{}: cannot be activated", node.line));
+        }
+        let mut add = vec![];
+        let changed = wait_until(MS(900), || {
+            let new: Vec<String> = self.nodes(foreground()).into_iter().map(|x| x.line).collect();
+            add = diff(&old, &new).0;
+            !add.is_empty()
+        });
+        add.truncate(3);
+        if changed {
+            Outcome::Confirmed(format!("{}; now {}", node.line, add.join(" / ")))
+        } else {
+            Outcome::Unverifiable(format!("{}: no visible change, maybe already active", node.line))
+        }
+    }
+
+    fn stroke(&mut self, h: HWND, app: App, pts: &[(f64, f64)]) -> Outcome {
+        if app != App::Paint || class(h) != "MSPaintApp" {
+            return Outcome::Refused("the mouse is only for the Paint canvas".into());
+        }
+        let Some(r) = self.canvas(h) else { return Outcome::Refused("canvas not found".into()) };
+        let (w, hh) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+        if pts.iter().any(|&(x, y)| x < 1.0 || y < 1.0 || x > w - 2.0 || y > hh - 2.0) {
+            return Outcome::Refused(format!("a point is outside the canvas ({w}x{hh})"));
+        }
+        let px: Vec<(i32, i32)> =
+            pts.iter().map(|&(x, y)| (r.left + x.round() as i32, r.top + y.round() as i32)).collect();
+        let t = Instant::now();
+        let res = mouse::drag(h, &px);
+        self.mouse_ms += t.elapsed().as_millis();
+        match res {
+            Ok(()) => Outcome::Unverifiable(format!("{} points sent to the canvas", px.len())),
+            Err(why) => Outcome::Refused(why),
+        }
+    }
+}
+
+fn activate(e: &IUIAutomationElement) -> bool {
+    unsafe {
+        if let Ok(p) = e.GetCurrentPattern(UIA_SelectionItemPatternId).and_then(|p| p.cast::<IUIAutomationSelectionItemPattern>()) {
+            p.Select().is_ok()
+        } else if let Ok(p) = e.GetCurrentPattern(UIA_TogglePatternId).and_then(|p| p.cast::<IUIAutomationTogglePattern>()) {
+            p.CurrentToggleState().is_ok_and(|s| s == ToggleState_On) || p.Toggle().is_ok()
+        } else if let Ok(p) = e.GetCurrentPattern(UIA_InvokePatternId).and_then(|p| p.cast::<IUIAutomationInvokePattern>()) {
+            p.Invoke().is_ok()
+        } else if let Ok(p) = e.GetCurrentPattern(UIA_ExpandCollapsePatternId).and_then(|p| p.cast::<IUIAutomationExpandCollapsePattern>()) {
+            p.Expand().is_ok()
+        } else {
+            false
+        }
+    }
+}

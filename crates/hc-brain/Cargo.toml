@@ -1,0 +1,20 @@
+[package]
+name = "hc-brain"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A model picks the gestures, a guard decides which ones are sent, and every effect is read back."
+publish = false
+
+[[bin]]
+name = "hc_run"
+path = "src/bin/hc_run.rs"
+
+[dependencies]
+hc-uia = { path = "../hc-uia" }
+hc-hands = { path = "../hc-hands" }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.58.0", features = ["Win32_Foundation","Win32_UI_Accessibility","Win32_System_Com","Win32_System_Ole","Win32_System_Variant","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging"] }

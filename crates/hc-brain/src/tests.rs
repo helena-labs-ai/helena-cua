@@ -1,0 +1,62 @@
+use super::*;
+
+fn el(name: &str, role: Role, value: &str) -> Element {
+    let mut e = Element::new(name, role);
+    e.value = Some(value.into());
+    e
+}
+
+#[test]
+fn parses_gestures() {
+    assert_eq!(parse_line("open paint"), Ok(Action::Open(App::Paint)));
+    assert_eq!(parse_line("key Ctrl+S"), Ok(Action::Key("ctrl+s".into())));
+    assert_eq!(parse_line("ctrl+l"), Ok(Action::Key("ctrl+l".into())));
+    assert_eq!(parse_line("type a  b "), Ok(Action::Type("a  b ".into())));
+    assert_eq!(parse_line("press #7"), Ok(Action::Press(7)));
+    assert_eq!(parse_line("click 3 4"), Ok(Action::Stroke(vec![(3.0, 4.0)])));
+    let Ok(Action::Stroke(p)) = parse_line("drag 0,0 60,0") else { panic!() };
+    assert_eq!((p.len(), p[10]), (11, (60.0, 0.0)));
+    let Ok(Action::Stroke(c)) = parse_line("circle 100 100 50") else { panic!() };
+    assert!(c.iter().all(|(x, y)| ((x - 100.0).hypot(y - 100.0) - 50.0).abs() < 1e-6));
+}
+
+#[test]
+fn refuses_everything_else() {
+    for l in [
+        "open cmd", "open", "key win+r", "key alt+f4", "key ctrl+w", "key ctrl+v", "type", "type a\tb",
+        "press x", "click 1", "drag 1,2", "drag 1,2 3", "circle 1 2 nan", "circle 1 2 99999",
+        "drag 0,0 999999999,0", "I will now click", "```", "",
+    ] {
+        assert!(parse_line(l).is_err(), "{l:?} was accepted");
+    }
+}
+
+#[test]
+fn risky_elements_need_a_person() {
+    for n in ["Supprimer", "Envoyer", "Oui", "Remplacer", "Fermer", "Partager", "Imprimer"] {
+        assert!(may_press(&el(n, Role::Button, "")).is_err(), "{n}");
+    }
+    assert!(may_press(&el("Autre note", Role::TabItem, "")).is_err());
+    assert!(may_press(&el("Remplissage", Role::Button, "")).is_ok());
+    assert!(may_press(&el("Jaune", Role::ListItem, "")).is_ok());
+}
+
+#[test]
+fn enter_never_runs_or_overwrites() {
+    let addr = el("Barre d'adresse", Role::Edit, "C:\\Windows");
+    let prog = el("Barre d'adresse", Role::Edit, "cmd /c del x");
+    let file = el("Nom du fichier :", Role::Edit, "C:\\a.txt");
+    let dir = |p: &str| p == "C:\\Windows";
+    assert!(may_enter(Some(&addr), Place::Explorer, dir, |_| false).is_ok());
+    assert!(may_enter(Some(&prog), Place::Explorer, dir, |_| false).is_err());
+    assert!(may_enter(Some(&file), Place::Dialog, dir, |_| false).is_ok());
+    assert!(may_enter(Some(&file), Place::Dialog, dir, |_| true).is_err());
+    assert!(may_enter(Some(&el("Oui", Role::Button, "")), Place::Dialog, dir, |_| false).is_err());
+    assert!(may_enter(None, Place::Other, dir, |_| false).is_err());
+}
+
+#[test]
+fn diff_lists_both_sides() {
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(diff(&v(&["a", "b"]), &v(&["b", "c"])), (v(&["c"]), v(&["a"])));
+}

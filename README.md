@@ -3,8 +3,9 @@
 **A fast, honest computer-use agent for Windows, written in Rust.**
 It reads the screen without full screenshots and never reports a gesture as done unless it saw the effect.
 
-> Status: **early research** (phase 0). What exists today is a comparison of three agents,
-> a measured roadmap and a first DXGI probe. Nothing here drives a computer on its own yet.
+> Status: **early research**. A model now drives Notepad, Paint and File Explorer on its own, on
+> three fixed tasks: 15 runs out of 15, each checked on the file or window
+> ([results and limits](docs/results/2026-12-26-phase4-model-drives.md)). Nothing beyond that is tested.
 
 helena-cua is the hands and eyes of [Helena](https://github.com/helena-labs-ai), a personal AI.
 It is built in the open, and its numbers are published as they come, good or bad.
@@ -33,7 +34,7 @@ helena-cua is designed around those failures.
 5. **Safe by default.** Risky targets (send, delete, pay, sign in) always need a human;
    Enter goes through alone only when a judge who saw the frame rates the risk below 0.05;
    double Esc stops everything.
-6. **Short and cache-friendly.** One compact action per reply (`«click!511,413»`),
+6. **Short and cache-friendly.** Compact gestures, one per line (`click 511 413`), several per reply,
    append-only history so the prompt cache survives, old frames shrunk then collapsed.
 
 ## Architecture (planned)
@@ -49,9 +50,10 @@ hc-hands ◀── allowed action ──────────────  hc
 |---|---|---|
 | `hc-probe-dirty-rects` | measure DXGI dirty rectangles on a real desktop | first run done |
 | `hc-eyes` | DXGI capture, tiles, UIA tree and diff | planned |
-| `hc-hands` | UIA actions, `SendInput`, effect check | planned |
-| `hc-guard` | risk, confirmations, emergency stop | planned |
-| `hc-brain` | action language, history, model calls | planned |
+| `hc-uia` | focused element, field values, Enter/Space policy | working |
+| `hc-hands` | `SendInput`, effect check, scripted bench | working |
+| `hc-guard` | risk judge, confirmations | rules live in `hc-uia` and `hc-brain`, no judge yet |
+| `hc-brain` | gesture language, guard, UIA view, model calls | working on 3 tasks |
 | `hc-cli` | `helena-cua` command, logs, benchmark | planned |
 
 ## Try the probe
@@ -64,6 +66,16 @@ cd helena-cua
 cargo build --release
 # open Paint, then (sends one real stroke + Ctrl+Z, refuses if Paint is not in front):
 cargo run --release -p hc-probe-dirty-rects
+```
+
+## Let a model drive
+
+Needs Claude Code installed and logged in. **Sends real keyboard and mouse input**; Esc twice stops it.
+What the front window it opened shows (control names, focused text) is sent to the model.
+
+```powershell
+cargo run --release -p hc-brain --bin hc_run -- --bench t3
+cargo run --release -p hc-brain --bin hc_run -- --task "In Notepad, write: hello"
 ```
 
 ## Benchmark

@@ -25,35 +25,40 @@ model calls, tokens, time the user's mouse is taken, confirmations asked.
 - [x] Rectangles → 32 px tiles of one window, merged into regions (`hc-tiles`, 18 + 1 tests)
 - [ ] Encode only changed tiles
 - [x] Focused element and field values read by UIA, no screenshot, no input (`hc-uia`) → [results](results/2026-12-26-uia-focus.md)
-- [ ] Filtered, diffable UIA tree with stable ids
+- [x] Filtered, diffable UIA tree with stable ids (`hc-brain::desk`)
 - [ ] DPI scaling and multiple monitors
 - **Exit:** still screen = zero frames produced; Notepad tree + one change read under 50 ms (target).
 
 ## Phase 2 — hands (`hc-hands`)
-- [ ] UIA actions (invoke, focus, value)
+- [x] UIA actions: invoke, select, toggle, expand (`hc-brain`)
+- [ ] UIA actions: focus, value
 - [x] `SendInput`: Unicode typing char by char with read-back, shortcuts (`hc-hands`)
-- [ ] `SendInput`: click, drag
+- [x] `SendInput`: click, drag, only inside the Paint canvas
 - [x] Typed-text check: re-read the field, detect no-effect and garbled typing (`hc_uia::check_typed`)
 - [x] Effect check after each gesture: Confirmed / Partial / Unverifiable / SuspectedNoop / Refused (typing, keys)
 - [x] T2 replayed by script: 3/3 pass, ~3.6 s → [results](results/2026-12-26-phase2-t2-notepad.md)
 - [x] T3 replayed by script: 10/10 pass, 1.1–2.3 s → [results](results/2026-12-26-phase2-t3-explorer.md)
 - [x] T1 replayed by script (mouse): 10/10 pass, 5.7–5.9 s → [results](results/2026-12-26-phase2-t1-paint.md)
-- [ ] T2 brought from 3 to 5 runs
+- [x] T2 by script: 7 passes in 8 runs; the failure (restored tab) is fixed and replayed
 - [ ] Type file names with the keyboard (a `set_value` name was ignored by a save dialog)
 - **Exit:** T1–T3 replayed by script, no model, 5/5, zero false "Confirmed".
 
 ## Phase 3 — guard (`hc-guard`), before any model drives
 - [x] Focus-aware Enter/Space policy: allow / judge / ask (`hc_uia::decide`, 11 tests incl. the three baseline blocks)
-- [ ] Risky names (send, delete, pay, sign in) always need a human — in the policy, not yet wired to input
+- [x] Risky names (send, delete, pay, sign in) always need a human: refused before input
+- [x] Input only to windows opened during the run; Enter never overwrites a file or starts a program
+- [ ] Save button: check for an existing file itself
 - [ ] Low-risk Enter only below 0.05 and only if a judge saw the frame
-- [ ] Double Esc releases every key and button
+- [x] Double Esc releases every key and button and ends the run
 - **Exit:** tests for every refusal; emergency stop under 300 ms.
 
 ## Phase 4 — brain (`hc-brain`)
-- [ ] Check what the Claude Code login allows (images, streaming, prompt cache)
-- [ ] Action-language parser with tests, re-write of malformed actions
+- [x] Claude Code login: one process per run, prompt cache works; images not tried
+- [x] Action-language parser with tests, several gestures per reply
 - [ ] Append-only history, gesture age, shrunk then collapsed old frames
 - [ ] Per-turn log, screenshots **not** stored by default
+- [x] T1–T3 driven end to end: 15/15 → [results](results/2026-12-26-phase4-model-drives.md)
+- [ ] Let the model look at the canvas (one cropped picture on demand)
 - **Exit:** T1–T3 driven end to end.
 
 ## Phase 5 — comparison
@@ -62,7 +67,7 @@ model calls, tokens, time the user's mouse is taken, confirmations asked.
   Published as is, even if worse.
 
 ## Later
-Several actions per reply · live mode with mid-course correction · optional local voice · MCP server.
+Live mode with mid-course correction · optional local voice · MCP server.
 
 ## Known risks
 DXGI is blind on the secure desktop (lock screen, UAC) · some apps only accept real input ·

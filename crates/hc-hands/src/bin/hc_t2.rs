@@ -123,14 +123,23 @@ fn main() {
     // 1. Open a fresh Notepad; wait for an *empty* text area in front.
     // Detached from our stdio, or the caller waits for Notepad to exit.
     use std::process::Stdio;
-    let _ = std::process::Command::new("notepad.exe")
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let launch = || {
+        let _ = std::process::Command::new("notepad.exe")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    };
+    launch();
     // A new Notepad does not always come to the front: find the untitled window and bring it.
-    let found = wait_until(Duration::from_secs(8), || {
+    // When it was not running, it may restore an old file instead of an untitled tab: launching
+    // it once more then adds the untitled one.
+    let untitled = || {
         ["Sans titre", "Untitled"].iter().any(|p| {
             hc_uia::win::find_window(p).is_some_and(|(h, t)| is_notepad(&t) && bring_front(h))
         })
-    });
+    };
+    let found = wait_until(Duration::from_secs(4), untitled) || {
+        launch();
+        wait_until(Duration::from_secs(6), untitled)
+    };
     if !found {
         stop("open", Outcome::Refused(format!("no untitled Notepad came to the front (front: {})", title(foreground()))));
     }

@@ -1,0 +1,210 @@
+//! Windows half, eyes: what the model sees, through UI Automation, without a screenshot.
+//! Only windows opened during this run, or dialogs they own, are ever described.
+
+use crate::{diff, App};
+use hc_hands::{mouse, win::*};
+use hc_uia::win::Uia;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub(crate) static OWN_ESC: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Esc twice within 600 ms: let go of every key and button, end the run at once.
+pub fn watch_double_esc() {
+    std::thread::spawn(|| {
+        let (mut down, mut last) = (false, 0u64);
+        loop {
+            let d = unsafe { GetAsyncKeyState(0x1B) } < 0;
+            if d && !down && now() > OWN_ESC.load(Ordering::SeqCst) {
+                if now() - last < 600 {
+                    mouse::release_all();
+                    println!("{{\"result\":\"stopped\",\"by\":\"double esc\",\"at\":{}}}", now());
+                    std::process::exit(130);
+                }
+                last = now();
+            }
+            down = d;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+pub fn class(h: HWND) -> String {
+    let mut b = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut b) } as usize;
+    String::from_utf16_lossy(&b[..n])
+}
+
+unsafe extern "system" fn paint_cb(h: HWND, l: LPARAM) -> BOOL {
+    if IsWindowVisible(h).as_bool() && class(h) == "MSPaintApp" {
+        (*(l.0 as *mut Vec<isize>)).push(h.0 as isize);
+    }
+    BOOL(1)
+}
+
+pub fn paints() -> Vec<isize> {
+    let mut v: Vec<isize> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(paint_cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+pub(crate) struct Node {
+    pub el: IUIAutomationElement,
+    pub key: String,
+    pub line: String,
+    pub rect: RECT,
+}
+
+pub struct Desk {
+    pub uia: Uia,
+    /// Windows opened during this run.
+    pub mine: Vec<(isize, App)>,
+    pub mouse_ms: u128,
+    ids: HashMap<String, usize>,
+    pub(crate) keys: Vec<String>,
+    seen: HashMap<isize, Vec<String>>,
+}
+
+fn role_word(ct: i32) -> Option<&'static str> {
+    Some(match ct {
+        50000 => "button",
+        50002 => "checkbox",
+        50003 => "combobox",
+        50004 => "field",
+        50007 => "item",
+        50011 => "menuitem",
+        50013 => "radio",
+        50030 => "document",
+        50031 => "splitbutton",
+        _ => return None,
+    })
+}
+
+pub(crate) fn short(s: &str, n: usize) -> String {
+    let s = s.replace(['\u{a0}', '\u{202f}'], " ").replace(['\r', '\n'], " | ");
+    if s.chars().count() > n { s.chars().take(n).collect::<String>() + "..." } else { s }
+}
+
+impl Desk {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Desk {
+        let uia = Uia::new().expect("UI Automation");
+        Desk { uia, mine: vec![], mouse_ms: 0, ids: HashMap::new(), keys: vec![], seen: HashMap::new() }
+    }
+
+    /// The front window, if it is ours or a dialog of ours.
+    pub fn front(&self) -> Option<(HWND, App)> {
+        let f = foreground();
+        let owner = unsafe { GetAncestor(f, GA_ROOTOWNER) };
+        self.mine.iter().find(|m| m.0 == f.0 as isize || m.0 == owner.0 as isize).map(|m| (f, m.1))
+    }
+
+    /// Visible, enabled, named controls, each with a number that stays the same all run long.
+    pub(crate) fn nodes(&mut self, h: HWND) -> Vec<Node> {
+        // Lists of files in Explorer and file dialogs are private and useless here: left out.
+        let no_items = matches!(class(h).as_str(), "CabinetWClass" | "#32770");
+        let auto = &self.uia.auto;
+        let read = || -> windows::core::Result<IUIAutomationElementArray> {
+            unsafe {
+                let c = auto.CreateCacheRequest()?;
+                for p in [
+                    UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_AutomationIdPropertyId,
+                    UIA_BoundingRectanglePropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+                ] {
+                    c.AddProperty(p)?;
+                }
+                let cond = auto.CreateTrueCondition()?;
+                auto.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &cond, &c)
+            }
+        };
+        let mut out = Vec::new();
+        let Ok(all) = read() else { return out };
+        let mut count: HashMap<String, usize> = HashMap::new();
+        for i in 0..unsafe { all.Length() }.unwrap_or(0) {
+            let Ok(el) = (unsafe { all.GetElement(i) }) else { continue };
+            let (ct, id, name, rect, off, on) = unsafe {
+                (
+                    el.CachedControlType().map(|c| c.0).unwrap_or(0),
+                    el.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default(),
+                    short(&el.CachedName().map(|s| s.to_string()).unwrap_or_default(), 60),
+                    el.CachedBoundingRectangle().unwrap_or_default(),
+                    el.CachedIsOffscreen().is_ok_and(|b| b.as_bool()),
+                    el.CachedIsEnabled().is_ok_and(|b| b.as_bool()),
+                )
+            };
+            if off {
+                continue;
+            }
+            if id == "image" && ct == 50026 {
+                let line = format!("canvas {}x{} px, active tool: {name}", rect.right - rect.left, rect.bottom - rect.top);
+                out.push(Node { el, key: "canvas".into(), line, rect });
+                continue;
+            }
+            let Some(word) = role_word(ct) else { continue };
+            if name.is_empty() || !on || (no_items && ct == 50007) {
+                continue;
+            }
+            // A radio button may carry its state in its name: keep that out of its identity.
+            let base = format!("{}|{ct}|{id}|{}", h.0 as isize, if ct == 50013 { "" } else { &name });
+            let n = count.entry(base.clone()).or_insert(0);
+            *n += 1;
+            let key = format!("{base}|{n}");
+            let next = self.keys.len() + 1;
+            let num = *self.ids.entry(key.clone()).or_insert(next);
+            if num == next {
+                self.keys.push(key.clone());
+            }
+            out.push(Node { el, line: format!("#{num} {word} {name}"), key, rect });
+        }
+        out.truncate(140);
+        out
+    }
+
+    pub(crate) fn canvas(&mut self, h: HWND) -> Option<RECT> {
+        self.nodes(h).into_iter().find(|n| n.key == "canvas").map(|n| n.rect)
+    }
+
+    /// Text view of the front window: whole the first time, then only what changed.
+    pub fn observe(&mut self) -> String {
+        let Some((h, _)) = self.front() else {
+            return if self.mine.is_empty() {
+                "No window of yours yet: use open.".into()
+            } else {
+                "The front window is not yours: gestures are blocked.".into()
+            };
+        };
+        let mut s = format!("window: {:?}\n", short(&title(h), 120));
+        if let Some(e) = self.uia.focused() {
+            s += &format!("focus: {} {:?}", e.role.name(), short(&e.name, 60));
+            if let Some(v) = &e.value {
+                s += &format!(" value {:?}", short(v, 300));
+            }
+            s.push('\n');
+        }
+        let lines: Vec<String> = self.nodes(h).into_iter().map(|n| n.line).collect();
+        match self.seen.get(&(h.0 as isize)) {
+            None => s += &format!("elements:\n{}\n", lines.join("\n")),
+            Some(old) => {
+                let (add, del) = diff(old, &lines);
+                if add.is_empty() && del.is_empty() {
+                    s += "elements: unchanged\n";
+                }
+                add.iter().for_each(|l| s += &format!("+ {l}\n"));
+                del.iter().for_each(|l| s += &format!("- {l}\n"));
+            }
+        }
+        self.seen.insert(h.0 as isize, lines);
+        s
+    }
+}

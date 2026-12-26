@@ -16,7 +16,7 @@ model calls, tokens, time the user's mouse is taken, confirmations asked.
 - [x] Probe refuses to send input to an unverified window
 - [ ] Probe v2: filter rectangles to the target window; compare with Windows.Graphics.Capture
 - [ ] Benchmark scripts T1–T3 with automatic result checks
-- [ ] Baseline: Freefall on T1–T3, and the model's share of total time
+- [x] Baseline: Freefall on T1–T3: 0/3, blocked by its safety gate; judge calls = 19.2 s of 28.9 s on T1 ([results](results/2026-12-26-freefall-baseline.md))
 - **Exit:** baseline numbers, and rectangles cover 100 % of a stroke. Fallback: tile diff in memory.
 
 ## Phase 1 — eyes (`hc-eyes`)

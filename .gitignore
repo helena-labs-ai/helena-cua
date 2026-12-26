@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.pdb
+# never commit what the agent saw
+runs/
+captures/
+*.png
+*.jpg
+*.log
+.env

@@ -1,0 +1,15 @@
+[package]
+name = "hc-uia"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read the focused element and field values with UI Automation; decide when Enter or Space is safe."
+publish = false
+
+[[bin]]
+name = "hc_focus"
+path = "src/bin/hc_focus.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.58.0", features = ["Win32_Foundation","Win32_System_Com","Win32_System_Ole","Win32_System_Variant","Win32_UI_Accessibility","Win32_UI_WindowsAndMessaging"] }

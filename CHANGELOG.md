@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.2 — 2026-12-26
+- `hc-tiles`: DXGI dirty/move rectangles → 32 px tiles of one window, merged into regions.
+- `hc-uia` + `hc_focus`: read-only UIA probe (focused element, field values of a background window);
+  focus-aware Enter/Space policy and typed-text check, with tests.
+
 ## 0.0.1 — 2026-12-26
 - Project started: comparison of Freefall, cua-driver and FlashCUA, roadmap.
 - `hc-probe-dirty-rects`: first DXGI dirty-rectangles probe, with a foreground-window guard.

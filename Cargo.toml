@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["probes/dirty-rects"]
+members = ["probes/dirty-rects", "crates/hc-tiles", "crates/hc-uia"]
 
 [workspace.package]
 edition = "2021"

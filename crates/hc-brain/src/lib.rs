@@ -15,6 +15,7 @@ pub mod grok;
 pub mod history;
 pub mod journal;
 pub mod judge;
+pub mod mcp;
 pub mod pic;
 #[cfg(windows)]
 pub mod desk;
@@ -415,4 +416,5 @@ pub fn diff(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests;
+
 

@@ -163,6 +163,20 @@ impl Desk {
         if !ready {
             return Outcome::Refused("the new window is not empty or not ready".into());
         }
+        // Isolated MCP session: a freshly launched Notepad may restore the user's previous tabs.
+        // Only one clean, empty tab may become ours.
+        if app == App::Notepad && self.isolate_session {
+            let mut verdict = Err(crate::desk::NOTEPAD_NOT_CLEAN.to_string());
+            wait_until(MS(3000), || {
+                let (tabs, editors) = self.notepad_snapshot(h);
+                verdict = crate::desk::notepad_is_single_empty_tab(tabs, &editors);
+                // Retry only while UI Automation has not exposed the editor yet.
+                verdict.is_ok() || !editors.is_empty()
+            });
+            if let Err(why) = verdict {
+                return Outcome::Refused(why);
+            }
+        }
         self.cached_canvas = None;
         self.mine.push((raw, app));
         Outcome::Confirmed(format!("new window {:?}", title(h)))

@@ -347,3 +347,97 @@ mod isolation_tests {
         assert!(may_adopt_existing(false, true));
     }
 }
+
+/// Why an isolated MCP session refuses a Notepad that is not one clean, empty, untitled tab.
+pub const NOTEPAD_NOT_CLEAN: &str =
+    "refused: Notepad restored previous tabs or content, not a clean empty window";
+
+/// Pure check on a Notepad UI Automation snapshot: `tab_count` TabItem nodes, and the value of
+/// each Document/Edit editor (`None` when the text could not be read).
+/// Language independent: tab and window titles ("Sans titre", "Untitled") are never inspected.
+pub fn notepad_is_single_empty_tab(tab_count: usize, editor_values: &[Option<String>]) -> Result<(), String> {
+    if tab_count > 1 {
+        return Err(NOTEPAD_NOT_CLEAN.into());
+    }
+    // Fail closed: without a readable editor we cannot prove the window is empty.
+    if editor_values.is_empty() {
+        return Err(NOTEPAD_NOT_CLEAN.into());
+    }
+    for v in editor_values {
+        match v {
+            Some(text) if text.trim().is_empty() => {}
+            _ => return Err(NOTEPAD_NOT_CLEAN.into()),
+        }
+    }
+    Ok(())
+}
+
+impl Desk {
+    /// Tab count and editor contents of a Notepad window, read straight from UI Automation
+    /// (the filtered `nodes` list drops TabItem controls, so it cannot count tabs).
+    pub(crate) fn notepad_snapshot(&self, h: HWND) -> (usize, Vec<Option<String>>) {
+        let mut tabs = 0;
+        let mut editors = Vec::new();
+        let read = || -> windows::core::Result<IUIAutomationElementArray> {
+            unsafe {
+                let cond = self.uia.auto.CreateTrueCondition()?;
+                self.uia.auto.ElementFromHandle(h)?.FindAll(TreeScope_Descendants, &cond)
+            }
+        };
+        let Ok(all) = read() else { return (tabs, editors) };
+        for i in 0..unsafe { all.Length() }.unwrap_or(0) {
+            let Ok(el) = (unsafe { all.GetElement(i) }) else { continue };
+            let e = hc_uia::win::describe(&el);
+            match e.role {
+                hc_uia::Role::TabItem => tabs += 1,
+                hc_uia::Role::Document | hc_uia::Role::Edit => editors.push(e.value),
+                _ => {}
+            }
+        }
+        (tabs, editors)
+    }
+}
+
+#[cfg(test)]
+mod notepad_clean_tests {
+    use super::{notepad_is_single_empty_tab, NOTEPAD_NOT_CLEAN};
+
+    fn v(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    #[test]
+    fn single_empty_tab_is_accepted_in_french_and_english() {
+        // Windows 11 tabbed Notepad, one untitled tab, empty editor.
+        assert_eq!(notepad_is_single_empty_tab(1, &[v("")]), Ok(()));
+        // Same on an English Windows: nothing depends on the tab title.
+        assert_eq!(notepad_is_single_empty_tab(1, &[v("\r\n")]), Ok(()));
+        assert_eq!(notepad_is_single_empty_tab(1, &[v("   ")]), Ok(()));
+    }
+
+    #[test]
+    fn classic_notepad_without_tabs_is_accepted_when_empty() {
+        assert_eq!(notepad_is_single_empty_tab(0, &[v("")]), Ok(()));
+    }
+
+    #[test]
+    fn restored_tabs_are_refused_even_if_the_active_tab_is_empty() {
+        assert_eq!(notepad_is_single_empty_tab(2, &[v("")]), Err(NOTEPAD_NOT_CLEAN.into()));
+        assert_eq!(notepad_is_single_empty_tab(3, &[v("")]), Err(NOTEPAD_NOT_CLEAN.into()));
+    }
+
+    #[test]
+    fn single_tab_with_text_is_refused() {
+        assert_eq!(notepad_is_single_empty_tab(1, &[v("helena-cua bench ok")]), Err(NOTEPAD_NOT_CLEAN.into()));
+        assert_eq!(notepad_is_single_empty_tab(0, &[v("notes")]), Err(NOTEPAD_NOT_CLEAN.into()));
+        // One empty editor plus one filled editor: refused.
+        assert_eq!(notepad_is_single_empty_tab(1, &[v(""), v("x")]), Err(NOTEPAD_NOT_CLEAN.into()));
+    }
+
+    #[test]
+    fn missing_or_unreadable_editor_fails_closed() {
+        assert_eq!(notepad_is_single_empty_tab(1, &[]), Err(NOTEPAD_NOT_CLEAN.into()));
+        assert_eq!(notepad_is_single_empty_tab(0, &[]), Err(NOTEPAD_NOT_CLEAN.into()));
+        assert_eq!(notepad_is_single_empty_tab(1, &[None]), Err(NOTEPAD_NOT_CLEAN.into()));
+    }
+}

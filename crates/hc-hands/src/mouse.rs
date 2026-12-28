@@ -6,7 +6,7 @@ use crate::win::foreground;
 use std::mem::size_of;
 use std::time::Duration;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GENERIC_READ, HWND, POINT};
+use windows::Win32::Foundation::{GENERIC_READ, HWND, POINT, RECT};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -43,6 +43,32 @@ pub fn move_to(x: i32, y: i32) {
 /// Our window is in front and nothing covers it at this point.
 pub fn owns(h: HWND, x: i32, y: i32) -> bool {
     unsafe { foreground() == h && GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == h }
+}
+
+/// Sample points every 32 px over a window rectangle, 8 px inside it: a maximized window
+/// overhangs its monitor by its invisible resize border.
+fn cover_grid(r: RECT) -> Vec<(i32, i32)> {
+    let axis = |lo: i32, hi: i32| -> Vec<i32> {
+        let (lo, hi) = (lo + 8, hi - 9);
+        if hi < lo {
+            return vec![];
+        }
+        (lo..hi).step_by(32).chain([hi]).collect()
+    };
+    let xs = axis(r.left, r.right);
+    axis(r.top, r.bottom).into_iter().flat_map(|y| xs.iter().map(move |&x| (x, y)).collect::<Vec<_>>()).collect()
+}
+
+/// First on-screen sample point of `r` where another window (dialog, always-on-top window) is above `h`,
+/// or where `h` is no longer in front. A screen capture of `r` would show that other window.
+pub fn covered_at(h: HWND, r: RECT) -> Option<(i32, i32)> {
+    let mons = crate::dpi::monitors();
+    cover_grid(r)
+        .into_iter()
+        .filter(|&(x, y)| {
+            mons.iter().any(|m| x >= m.rect.left && x < m.rect.right && y >= m.rect.top && y < m.rect.bottom)
+        })
+        .find(|&(x, y)| !owns(h, x, y))
 }
 
 fn goto(h: HWND, x: i32, y: i32) -> Result<(), String> {
@@ -108,3 +134,20 @@ pub fn load_picture(path: &std::path::Path) -> windows::core::Result<Picture> {
     }
 }
 
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    #[test]
+    fn grid_stays_inside_and_leaves_no_gap_over_32_px() {
+        let r = RECT { left: -8, top: -8, right: 1048, bottom: 700 };
+        let g = cover_grid(r);
+        assert!(g.iter().all(|&(x, y)| (0..1040).contains(&x) && (0..692).contains(&y)));
+        assert!(g.contains(&(0, 0)) && g.contains(&(1039, 691)));
+        let mut xs: Vec<i32> = g.iter().map(|p| p.0).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        assert!(xs.windows(2).all(|w| w[1] - w[0] <= 32));
+        assert!(cover_grid(RECT { left: 0, top: 0, right: 10, bottom: 10 }).is_empty());
+    }
+}

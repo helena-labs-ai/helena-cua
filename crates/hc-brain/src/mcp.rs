@@ -307,6 +307,10 @@ pub fn serve_stdio<R: BufRead, W: Write, B: ToolBackend>(
 pub const LOOK_FORBIDDEN_CLASS: &str =
     "refused: screenshots of Explorer and file dialogs are refused in isolated mode to prevent leaking filenames";
 
+/// Why helena_look refuses a session window that something else covers.
+pub const LOOK_COVERED: &str =
+    "refused: another window or dialog covers this window, so a screenshot would show it; close the dialog first";
+
 /// Pure class check for helena_look in isolated MCP mode: Explorer windows (CabinetWClass)
 /// and file/common dialogs (#32770) show filenames that the UI Automation text already filters
 /// out, so their screenshots are refused even when the window belongs to the session.
@@ -577,10 +581,18 @@ elements:
                     if unsafe { GetWindowRect(h, &mut r) }.is_err() {
                         return Ok(ToolResult::error_text("GetWindowRect failed"));
                     }
+                    // DXGI copies the screen, not the window: a file dialog or a user window above the target
+                    // would be in the picture. Checked before and after, in case one appears meanwhile.
+                    if self.desk.isolate_session && hc_hands::mouse::covered_at(h, r).is_some() {
+                        return Ok(ToolResult::error_text(LOOK_COVERED));
+                    }
                     let (diff, capture) = match self.desk.eyes.capture_if_changed(h, r, true) {
                         Ok(v) => v,
                         Err(e) => return Ok(ToolResult::error_text(format!("capture failed: {e}"))),
                     };
+                    if self.desk.isolate_session && hc_hands::mouse::covered_at(h, r).is_some() {
+                        return Ok(ToolResult::error_text(LOOK_COVERED));
+                    }
 
                     let (png_bytes, crop_rect) = match mode {
                         "full" => {

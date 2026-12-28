@@ -84,29 +84,37 @@ impl Desk {
                 });
             }
             App::Notepad => {
-                let mut find = || {
+                let mut find_untitled = || {
                     raw = ["Sans titre", "Untitled"].iter()
                         .filter_map(|p| find_window(p))
                         .find(|(_, t)| t.contains("Bloc-notes") || t.contains("Notepad"))
                         .map_or(0, |(h, _)| h.0 as isize);
                     raw != 0
                 };
-                // Not running yet, it may restore an old file: a second launch adds an untitled tab.
-                start("notepad");
-                // Such a window, there for 700 ms without an untitled tab, will not get one by itself.
-                let mut restored: Option<Instant> = None;
-                wait_until(MS(4000), || {
-                    if find() {
-                        return true;
-                    }
-                    if find_window("Bloc-notes").or_else(|| find_window("Notepad")).is_some_and(|(h, _)| class(h) == "Notepad") {
-                        return restored.get_or_insert_with(Instant::now).elapsed() >= MS(700);
-                    }
-                    false
-                });
-                if !find() {
+                let any_notepad = || windows_of("Notepad").into_iter().next().map(|h| HWND(h as *mut _));
+                // Reuse an existing Notepad window if open; otherwise launch Notepad once.
+                if any_notepad().is_none() {
                     start("notepad");
-                    wait_until(MS(6000), &mut find);
+                    // A restored session without an untitled tab for 700 ms will not open one by itself.
+                    let mut restored: Option<Instant> = None;
+                    wait_until(MS(4000), || {
+                        if find_untitled() {
+                            return true;
+                        }
+                        if any_notepad().is_some() {
+                            return restored.get_or_insert_with(Instant::now).elapsed() >= MS(700);
+                        }
+                        false
+                    });
+                }
+                if !find_untitled() {
+                    // Open a new untitled tab in the existing window via Ctrl+N instead of spawning a second instance.
+                    if let Some(h) = any_notepad() {
+                        if bring_front(h) {
+                            chord(&parse_chord("ctrl+n").expect("ctrl+n parses"));
+                            wait_until(MS(6000), &mut find_untitled);
+                        }
+                    }
                 }
             }
         }

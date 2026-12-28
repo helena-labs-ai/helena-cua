@@ -6,7 +6,7 @@
 //! - Spawn/network/timeout/JSON errors return `saw_frame: false` and risk `1.0`.
 //! - Screenshots are never written to disk.
 
-use crate::{claude, Place, RiskAssessment};
+use crate::{Driver, Place, RiskAssessment};
 use hc_uia::Element;
 use std::sync::Mutex;
 
@@ -90,14 +90,19 @@ pub fn parse_judge_reply(raw: &str, saw_frame: bool) -> Result<RiskAssessment, S
 /// Lazily started only on the first ambiguous Enter (`Verdict::Judge`), so runs that never hit
 /// an ambiguous Enter pay zero startup cost.
 pub struct VisualJudge {
+    backend: Option<String>,
     model: String,
     quiet: bool,
-    session: Mutex<Option<claude::Brain>>,
+    session: Mutex<Option<Driver>>,
 }
 
 impl VisualJudge {
     pub fn new(model: impl Into<String>, quiet: bool) -> Self {
-        Self { model: model.into(), quiet, session: Mutex::new(None) }
+        Self { backend: None, model: model.into(), quiet, session: Mutex::new(None) }
+    }
+
+    pub fn new_with_backend(backend: Option<String>, model: impl Into<String>, quiet: bool) -> Self {
+        Self { backend, model: model.into(), quiet, session: Mutex::new(None) }
     }
 
     pub fn model(&self) -> &str {
@@ -127,7 +132,7 @@ impl VisualJudge {
             Err(_) => return fail("judge session lock poisoned".into()),
         };
         if guard.is_none() {
-            match claude::Brain::start(&self.model, JUDGE_SYSTEM) {
+            match Driver::start_with_backend(self.backend.as_deref(), &self.model, JUDGE_SYSTEM, false) {
                 Ok(b) => *guard = Some(b),
                 Err(e) => return fail(format!("judge start failed: {e}")),
             }

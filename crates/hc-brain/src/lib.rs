@@ -11,29 +11,53 @@ mod act;
 mod mail;
 pub mod claude;
 pub mod deepseek;
+pub mod grok;
 pub mod judge;
 pub mod pic;
 #[cfg(windows)]
 pub mod desk;
 
-/// Whichever model drives: `deepseek-*` goes to the DeepSeek API, anything else to Claude Code.
+/// Whichever model drives: Claude Code CLI (default), official `grok` CLI (subscription), or DeepSeek API.
 pub enum Driver {
     Claude(claude::Brain),
+    Grok(grok::Brain),
     DeepSeek(deepseek::Chat, claude::Reply, VecDeque<String>),
 }
 
 impl Driver {
     pub fn start(model: &str, system: &str, think: bool) -> Result<Driver, String> {
-        if model.starts_with("deepseek") {
-            return deepseek::Chat::start(model, system, think).map(|c| Driver::DeepSeek(c, claude::Reply::default(), VecDeque::new()));
+        Self::start_with_backend(None, model, system, think)
+    }
+
+    pub fn start_with_backend(backend: Option<&str>, model: &str, system: &str, think: bool) -> Result<Driver, String> {
+        let chosen = match backend.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("grok") => "grok",
+            Some("claude") => "claude",
+            Some("deepseek") => "deepseek",
+            Some(other) => return Err(format!("unknown backend {other:?} (expected claude, grok, or deepseek)")),
+            None => {
+                let m = model.trim().to_ascii_lowercase();
+                if m.starts_with("grok") {
+                    "grok"
+                } else if m.starts_with("deepseek") {
+                    "deepseek"
+                } else {
+                    "claude"
+                }
+            }
+        };
+        match chosen {
+            "grok" => grok::Brain::start(model, system).map(Driver::Grok),
+            "deepseek" => deepseek::Chat::start(model, system, think).map(|c| Driver::DeepSeek(c, claude::Reply::default(), VecDeque::new())),
+            _ => claude::Brain::start(model, system).map(Driver::Claude).map_err(|e| format!("claude: {e}")),
         }
-        claude::Brain::start(model, system).map(Driver::Claude).map_err(|e| format!("claude: {e}"))
     }
 
     /// `look`: a PNG shown with the text. Then take the answer with `line` and `finish`.
     pub fn send(&mut self, text: &str, look: Option<&[u8]>) -> Result<(), String> {
         match self {
             Driver::Claude(b) => b.send(text, look),
+            Driver::Grok(b) => b.send(text, look),
             Driver::DeepSeek(c, r, left) => {
                 *r = c.ask(text, look)?;
                 *left = r.text.lines().map(String::from).collect();
@@ -42,10 +66,11 @@ impl Driver {
         }
     }
 
-    /// Next line of the answer: with Claude, while the rest is still being written.
+    /// Next line of the answer: with Claude or Grok, while the rest is still being written.
     pub fn line(&mut self) -> Result<Option<String>, String> {
         match self {
             Driver::Claude(b) => b.line(),
+            Driver::Grok(b) => b.line(),
             Driver::DeepSeek(_, _, left) => Ok(left.pop_front()),
         }
     }
@@ -53,6 +78,7 @@ impl Driver {
     pub fn finish(&mut self) -> Result<claude::Reply, String> {
         match self {
             Driver::Claude(b) => b.finish(),
+            Driver::Grok(b) => b.finish(),
             Driver::DeepSeek(_, r, _) => Ok(r.clone()),
         }
     }
@@ -60,6 +86,7 @@ impl Driver {
     pub fn model(&self) -> &str {
         match self {
             Driver::Claude(b) => &b.model,
+            Driver::Grok(b) => &b.model,
             Driver::DeepSeek(c, ..) => &c.model,
         }
     }

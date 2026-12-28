@@ -73,13 +73,19 @@ fn main() {
     let system = if blind { SYSTEM.to_string() } else { format!("{SYSTEM}{LOOK}") };
     let mut look: Option<Vec<u8>> = None;
     let mut looks = 0;
-    let model = opt("--model").unwrap_or_else(|| "sonnet".into());
+    let backend = opt("--backend");
+    let default_model = match backend.as_deref() {
+        Some(b) if b.eq_ignore_ascii_case("grok") => "grok-4.7",
+        _ => "sonnet",
+    };
+    let model = opt("--model").unwrap_or_else(|| default_model.into());
     if !blind {
         let judge_model = opt("--judge-model").unwrap_or_else(|| model.clone());
-        let judge = hc_brain::judge::VisualJudge::new(judge_model, quiet);
+        let judge_backend = if opt("--judge-model").is_some() { None } else { backend.clone() };
+        let judge = hc_brain::judge::VisualJudge::new_with_backend(judge_backend, judge_model, quiet);
         desk.enter_judge = Some(Box::new(move |ctx, png| Some(judge.evaluate(ctx, png))));
     }
-    let mut brain = Driver::start(&model, &system, flag("--think")).unwrap_or_else(|e| {
+    let mut brain = Driver::start_with_backend(backend.as_deref(), &model, &system, flag("--think")).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });

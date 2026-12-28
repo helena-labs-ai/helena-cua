@@ -308,13 +308,13 @@ mod win_backend {
     use super::*;
     use crate::desk::{class, Desk};
     use crate::pic;
-    use crate::{parse_line, App};
+    use crate::parse_line;
     use hc_hands::dpi::{dpi_for_window, dpi_to_scale, monitors, virtual_screen};
     use hc_hands::win::{bring_front, title};
     use hc_tiles::Rect;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, IsWindow, IsWindowVisible,
+        EnumWindows, GetAncestor, GetWindowRect, IsWindow, IsWindowVisible, GA_ROOTOWNER,
     };
 
     #[derive(Debug, Clone)]
@@ -383,14 +383,6 @@ mod win_backend {
         Err(RpcError::invalid_params("provide either 'hwnd' or 'title'"))
     }
 
-    fn app_for_class(cls: &str) -> App {
-        match cls {
-            "MSPaintApp" => App::Paint,
-            "CabinetWClass" => App::Explorer,
-            "Outlook Host" => App::Outlook,
-            _ => App::Notepad,
-        }
-    }
 
     fn rect_json(r: Rect) -> Value {
         json!({ "left": r.left, "top": r.top, "right": r.right, "bottom": r.bottom })
@@ -411,11 +403,10 @@ mod win_backend {
             Self { desk: Desk::new() }
         }
 
-        fn ensure_registered(&mut self, h: HWND) {
-            let id = h.0 as isize;
-            if !self.desk.mine.iter().any(|(m, _)| *m == id) {
-                self.desk.mine.push((id, app_for_class(&class(h))));
-            }
+        /// Gestures only go to windows this session opened (or their dialogs), as in `Desk::front`.
+        fn is_ours(&self, h: HWND) -> bool {
+            let owner = unsafe { GetAncestor(h, GA_ROOTOWNER) };
+            self.desk.mine.iter().any(|m| m.0 == h.0 as isize || m.0 == owner.0 as isize)
         }
     }
 
@@ -608,7 +599,11 @@ elements:
 
                     if args.get("hwnd").is_some() || args.get("title").is_some() {
                         let h = resolve_target(args)?;
-                        self.ensure_registered(h);
+                        if !self.is_ours(h) {
+                            return Ok(ToolResult::error_text(
+                                "refused: this window was not opened by this session; use the open action first",
+                            ));
+                        }
                         let _ = bring_front(h);
                     }
 

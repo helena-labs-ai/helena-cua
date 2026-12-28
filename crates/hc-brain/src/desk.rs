@@ -105,6 +105,9 @@ pub struct Desk {
     pub(crate) cached_canvas: Option<(isize, RECT, RECT, String)>,
     /// MCP sessions: never adopt a window that was already open before this session (Notepad reuse, Outlook).
     pub isolate_session: bool,
+    /// Isolated MCP: Notepad windows this session launched, then refused because they restored
+    /// previous tabs or content. Never added to mine, never closed (they may hold the user's notes).
+    pub(crate) refused_notepad: Vec<isize>,
 }
 
 fn role_word(ct: i32) -> Option<&'static str> {
@@ -131,7 +134,7 @@ impl Desk {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Desk {
         let uia = Uia::new().expect("UI Automation");
-        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new(), eyes: hc_hands::eyes::DxgiEyes::new(), last_diff: None, enter_judge: None, cached_canvas: None, isolate_session: false }
+        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new(), eyes: hc_hands::eyes::DxgiEyes::new(), last_diff: None, enter_judge: None, cached_canvas: None, isolate_session: false, refused_notepad: vec![] }
     }
 
     /// The front window, if it is ours or a dialog of ours.
@@ -330,6 +333,44 @@ impl Desk {
 /// An isolated MCP session may only do so when that window is already one of its own.
 pub fn may_adopt_existing(isolate_session: bool, already_ours: bool) -> bool {
     !isolate_session || already_ours
+}
+
+/// Refusal when an isolated open notepad finds a Notepad window the user already had open.
+pub const NOTEPAD_BELONGS_TO_USER: &str = "an existing Notepad window belongs to the user, not this session";
+
+/// Refusal when an isolated open notepad is retried while a Notepad this session launched,
+/// then refused for restored tabs, is still open (it was left open to preserve the user's notes).
+pub const NOTEPAD_REFUSED_RESTORED_STILL_OPEN: &str =
+    "a Notepad window launched earlier in this session restored previous tabs and was left open to preserve your notes; close it manually before opening a clean session Notepad";
+
+/// Pure decision for the refusal message of an isolated open notepad that finds existing
+/// Notepad windows it may not adopt. existing: currently open Notepad windows;
+/// refused: Notepad windows this session launched and then refused for restored tabs.
+pub fn existing_notepad_refusal(existing: &[isize], refused: &[isize]) -> &'static str {
+    if existing.iter().any(|w| refused.contains(w)) {
+        NOTEPAD_REFUSED_RESTORED_STILL_OPEN
+    } else {
+        NOTEPAD_BELONGS_TO_USER
+    }
+}
+
+#[cfg(test)]
+mod existing_notepad_refusal_tests {
+    use super::{existing_notepad_refusal, NOTEPAD_BELONGS_TO_USER, NOTEPAD_REFUSED_RESTORED_STILL_OPEN};
+
+    #[test]
+    fn preexisting_user_notepad_keeps_the_generic_refusal() {
+        assert_eq!(existing_notepad_refusal(&[0x100], &[]), NOTEPAD_BELONGS_TO_USER);
+        // A previously refused window that the user has since closed does not change the message.
+        assert_eq!(existing_notepad_refusal(&[0x200], &[0x100]), NOTEPAD_BELONGS_TO_USER);
+    }
+
+    #[test]
+    fn previously_refused_restored_notepad_gets_the_clearer_refusal() {
+        assert_eq!(existing_notepad_refusal(&[0x100], &[0x100]), NOTEPAD_REFUSED_RESTORED_STILL_OPEN);
+        assert_eq!(existing_notepad_refusal(&[0x200, 0x100], &[0x100]), NOTEPAD_REFUSED_RESTORED_STILL_OPEN);
+        assert!(NOTEPAD_REFUSED_RESTORED_STILL_OPEN.contains("close it manually"));
+    }
 }
 
 #[cfg(test)]

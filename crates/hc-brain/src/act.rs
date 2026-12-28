@@ -1,7 +1,7 @@
 
 //! Windows half, hands: each gesture passes the guard, is sent, then its effect is read back.
 
-use crate::desk::{class, may_adopt_existing, now, paints, short, windows_of, Desk, OWN_ESC};
+use crate::desk::{class, existing_notepad_refusal, may_adopt_existing, now, paints, short, windows_of, Desk, OWN_ESC};
 use crate::{diff, is_fill_tool, is_save_button, may_enter_with_judge, may_press, may_save, outlook_allows, Action, App, Place};
 use hc_hands::{mouse, parse_chord, shell, win::*, Outcome};
 use hc_uia::{check_typed, decide, win::{describe, find_window}, Element, Key, Role, TypeCheck, Verdict};
@@ -103,7 +103,9 @@ impl Desk {
                     let existing = windows_of("Notepad");
                     let all_ours = existing.iter().all(|w| self.mine.iter().any(|m| m.0 == *w));
                     if !existing.is_empty() && !may_adopt_existing(self.isolate_session, all_ours) {
-                        return Outcome::Refused("an existing Notepad window belongs to the user, not this session".into());
+                        // Clearer message when that window is one this session launched and refused for restored tabs.
+                        let why = existing_notepad_refusal(&existing, &self.refused_notepad);
+                        return Outcome::Refused(why.into());
                     }
                 }
                 // Reuse an existing Notepad window if open; otherwise launch Notepad once.
@@ -174,6 +176,10 @@ impl Desk {
                 verdict.is_ok() || !editors.is_empty()
             });
             if let Err(why) = verdict {
+                // Remember it (without owning or closing it) so a retry explains why it is still there.
+                if !self.refused_notepad.contains(&raw) {
+                    self.refused_notepad.push(raw);
+                }
                 return Outcome::Refused(why);
             }
         }

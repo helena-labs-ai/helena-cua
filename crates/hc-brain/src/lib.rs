@@ -12,6 +12,7 @@ mod mail;
 pub mod claude;
 pub mod deepseek;
 pub mod grok;
+pub mod history;
 pub mod journal;
 pub mod judge;
 pub mod pic;

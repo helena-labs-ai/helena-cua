@@ -92,6 +92,7 @@ fn main() {
         std::process::exit(2);
     });
 
+    let mut history = hc_brain::history::History::new(1);
     let mut msg = format!("TASK: {task}\n\n{}", desk.observe());
     let (mut calls, mut model_ms, mut fresh, mut cached, mut out, mut gestures, mut refused) = (0, 0, 0, 0, 0, 0, 0);
     let mut end = "turn limit".to_string();
@@ -101,6 +102,7 @@ fn main() {
         let sent_crop = look_crop.take();
         let had_image = sent_pic.is_some();
         let image_bytes = sent_pic.as_ref().map_or(0, Vec::len);
+        let sent_dims = sent_pic.as_deref().and_then(hc_brain::history::png_dimensions);
         if let Err(e) = brain.send(&msg, sent_pic.as_deref()) {
             end = e;
             break;
@@ -249,6 +251,27 @@ fn main() {
                 fresh += r.fresh_in;
                 cached += r.cached_in;
                 out += r.out;
+                history.push(hc_brain::history::HistoryTurn {
+                    turn: turn_idx,
+                    gestures: turn_gestures
+                        .iter()
+                        .map(|g| hc_brain::history::HistoryGesture {
+                            line: g.line.clone(),
+                            kind: g.kind.clone(),
+                            detail: g.detail.clone(),
+                        })
+                        .collect(),
+                    image: if had_image {
+                        Some(hc_brain::history::ImageMeta {
+                            width: sent_dims.map(|d| d.0),
+                            height: sent_dims.map(|d| d.1),
+                            bytes: image_bytes,
+                            crop: sent_crop,
+                        })
+                    } else {
+                        None
+                    },
+                });
                 if let Some(j) = &journal {
                     let rec = hc_brain::journal::TurnRecord {
                         ts: hc_brain::journal::now_utc_iso8601(),
@@ -296,6 +319,10 @@ fn main() {
             if let Some(d) = opt("--looks") {
                 let _ = std::fs::write(std::path::Path::new(&d).join(format!("look_{stamp}_{looks}.png")), p);
             }
+        }
+        let older = history.render_older(turn_idx + 1);
+        if !older.is_empty() {
+            msg += &format!("\nHISTORY\n{older}");
         }
         msg += &format!("\nNOW\n{}", desk.observe());
     }

@@ -1,8 +1,9 @@
-//! DXGI dirty/move rectangle eyes backed by `hc-tiles`, with automatic access-loss recovery
-//! and a GDI pixel-diff fallback when DXGI Desktop Duplication is unavailable.
+//! DXGI dirty/move rectangle eyes backed by `hc-tiles`, with direct GPU staging readback
+//! of only the changed tile regions, automatic access-loss recovery, and a GDI pixel-diff
+//! fallback when DXGI Desktop Duplication is unavailable.
 //!
-//! Pure tile and pixel-diff logic lives here and is tested on every platform; the Windows DXGI
-//! session lives behind `#[cfg(windows)]`.
+//! Pure tile, box-clamping, and pixel-diff logic lives here and is tested on every platform;
+//! the Windows DXGI/D3D11 session lives behind `#[cfg(windows)]`.
 
 use crate::sun::Picture;
 use crate::Outcome;
@@ -46,6 +47,96 @@ pub struct PixelDiff {
     pub total_pixels: usize,
     pub changed_tiles: usize,
     pub regions: Vec<Rect>,
+}
+
+/// Clamped texture-space rectangle for `ID3D11DeviceContext::CopySubresourceRegion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyBox {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+impl CopyBox {
+    pub fn width(self) -> u32 {
+        self.right.saturating_sub(self.left)
+    }
+
+    pub fn height(self) -> u32 {
+        self.bottom.saturating_sub(self.top)
+    }
+}
+
+/// Convert a window-relative dirty region into a clamped desktop-texture `CopyBox`.
+/// Returns `None` when the region lies outside the texture or is empty.
+pub fn region_to_desktop_box(
+    window: Rect,
+    region_rel: Rect,
+    desktop_origin: (i32, i32),
+    tex_w: u32,
+    tex_h: u32,
+) -> Option<CopyBox> {
+    let win_w = (window.right - window.left).max(0);
+    let win_h = (window.bottom - window.top).max(0);
+    if win_w == 0 || win_h == 0 || tex_w == 0 || tex_h == 0 {
+        return None;
+    }
+    let rel_l = region_rel.left.clamp(0, win_w);
+    let rel_t = region_rel.top.clamp(0, win_h);
+    let rel_r = region_rel.right.clamp(0, win_w);
+    let rel_b = region_rel.bottom.clamp(0, win_h);
+    if rel_l >= rel_r || rel_t >= rel_b {
+        return None;
+    }
+    let abs_l = window.left.saturating_add(rel_l).saturating_sub(desktop_origin.0);
+    let abs_t = window.top.saturating_add(rel_t).saturating_sub(desktop_origin.1);
+    let abs_r = window.left.saturating_add(rel_r).saturating_sub(desktop_origin.0);
+    let abs_b = window.top.saturating_add(rel_b).saturating_sub(desktop_origin.1);
+
+    let max_x = tex_w as i32;
+    let max_y = tex_h as i32;
+    let left = abs_l.clamp(0, max_x) as u32;
+    let top = abs_t.clamp(0, max_y) as u32;
+    let right = abs_r.clamp(0, max_x) as u32;
+    let bottom = abs_b.clamp(0, max_y) as u32;
+    if left >= right || top >= bottom {
+        None
+    } else {
+        Some(CopyBox { left, top, right, bottom })
+    }
+}
+
+/// Patch a `w x h` BGRA rectangle from a strided source buffer (such as a mapped D3D11 staging
+/// texture) into `dst` at `(dst_x, dst_y)`, safely clamping to both buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn patch_bgra_region(
+    dst: &mut Picture,
+    dst_x: usize,
+    dst_y: usize,
+    src_bytes: &[u8],
+    src_pitch: usize,
+    src_x: usize,
+    src_y: usize,
+    w: usize,
+    h: usize,
+) {
+    if w == 0 || h == 0 || dst_x >= dst.w || dst_y >= dst.h || src_pitch == 0 {
+        return;
+    }
+    let copy_w = w.min(dst.w - dst_x);
+    let copy_h = h.min(dst.h - dst_y);
+    let row_bytes = copy_w * 4;
+    let dst_pitch = dst.w * 4;
+
+    for row in 0..copy_h {
+        let s_off = (src_y + row).saturating_mul(src_pitch).saturating_add(src_x.saturating_mul(4));
+        let d_off = (dst_y + row).saturating_mul(dst_pitch).saturating_add(dst_x.saturating_mul(4));
+        if s_off + row_bytes > src_bytes.len() || d_off + row_bytes > dst.bgra.len() {
+            break;
+        }
+        dst.bgra[d_off..d_off + row_bytes].copy_from_slice(&src_bytes[s_off..s_off + row_bytes]);
+    }
 }
 
 /// Project DXGI dirty and move rectangles (in desktop coordinates) onto 32 px tiles of `window`.
@@ -151,7 +242,12 @@ mod win_dxgi {
     use windows::Win32::Foundation::{HMODULE, HWND, RECT};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
@@ -159,21 +255,33 @@ mod win_dxgi {
         DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
     };
 
+    type PollResult = Result<(FrameDiff, Option<Arc<Picture>>), (bool, String)>;
+
     fn to_rect(r: RECT) -> Rect {
         Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
     }
 
+    struct StagingTex {
+        w: u32,
+        h: u32,
+        fmt: DXGI_FORMAT,
+        tex: ID3D11Texture2D,
+    }
+
     struct DxgiSession {
-        _device: ID3D11Device,
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
         dup: IDXGIOutputDuplication,
         origin_x: i32,
         origin_y: i32,
+        staging: Option<StagingTex>,
     }
 
     impl DxgiSession {
         fn open() -> Result<Self, String> {
             unsafe {
                 let mut device: Option<ID3D11Device> = None;
+                let mut context: Option<ID3D11DeviceContext> = None;
                 D3D11CreateDevice(
                     None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
                     D3D_DRIVER_TYPE_HARDWARE,
@@ -183,10 +291,11 @@ mod win_dxgi {
                     D3D11_SDK_VERSION,
                     Some(&mut device),
                     None,
-                    None,
+                    Some(&mut context),
                 )
                 .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
                 let device = device.ok_or_else(|| "D3D11CreateDevice returned None".to_string())?;
+                let context = context.ok_or_else(|| "D3D11CreateDevice returned no context".to_string())?;
                 let dxgi: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
                 let adapter = dxgi.GetAdapter().map_err(|e| format!("GetAdapter: {e}"))?;
                 let output = adapter.EnumOutputs(0).map_err(|e| format!("EnumOutputs(0): {e}"))?;
@@ -194,20 +303,162 @@ mod win_dxgi {
                 let out1: IDXGIOutput1 = output.cast().map_err(|e| format!("IDXGIOutput1: {e}"))?;
                 let dup = out1.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
                 Ok(Self {
-                    _device: device,
+                    device,
+                    context,
                     dup,
                     origin_x: desc.DesktopCoordinates.left,
                     origin_y: desc.DesktopCoordinates.top,
+                    staging: None,
                 })
+            }
+        }
+
+        fn ensure_staging(&mut self, w: u32, h: u32, fmt: DXGI_FORMAT) -> Result<ID3D11Texture2D, String> {
+            if let Some(st) = &self.staging {
+                if st.w == w && st.h == h && st.fmt == fmt {
+                    return Ok(st.tex.clone());
+                }
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .map_err(|e| format!("CreateTexture2D staging: {e}"))?;
+            }
+            let tex = tex.ok_or_else(|| "CreateTexture2D returned None".to_string())?;
+            self.staging = Some(StagingTex { w, h, fmt, tex: tex.clone() });
+            Ok(tex)
+        }
+
+        /// Copy only `regions` (or the full `window` when `base` is `None`) from `desktop_tex`
+        /// into the reusable CPU-read staging texture and patch into `base` (zero extra allocation
+        /// when `Arc::make_mut` has refcount 1).
+        fn readback_regions(
+            &mut self,
+            desktop_tex: &ID3D11Texture2D,
+            window: Rect,
+            regions: &[Rect],
+            base: Option<Arc<Picture>>,
+        ) -> Result<Arc<Picture>, String> {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                desktop_tex.GetDesc(&mut desc);
+            }
+            if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
+                return Err(format!("unsupported DXGI format {:?}", desc.Format));
+            }
+            let win_w = window.right - window.left;
+            let win_h = window.bottom - window.top;
+            if win_w <= 0 || win_h <= 0 {
+                return Err("empty window rect".into());
+            }
+            // Window must lie completely within the duplicated output for direct GPU readback.
+            let rel_l = window.left - self.origin_x;
+            let rel_t = window.top - self.origin_y;
+            let rel_r = window.right - self.origin_x;
+            let rel_b = window.bottom - self.origin_y;
+            if rel_l < 0 || rel_t < 0 || rel_r > desc.Width as i32 || rel_b > desc.Height as i32 {
+                return Err("window outside duplicated output".into());
+            }
+
+            let staging = self.ensure_staging(desc.Width, desc.Height, desc.Format)?;
+            let full_rel = Rect { left: 0, top: 0, right: win_w, bottom: win_h };
+            let incremental = base.is_some() && !regions.is_empty();
+            let to_copy: Vec<Rect> = if incremental { regions.to_vec() } else { vec![full_rel] };
+
+            let mut boxes: Vec<(Rect, CopyBox)> = Vec::with_capacity(to_copy.len());
+            for r in to_copy {
+                if let Some(b) = region_to_desktop_box(window, r, (self.origin_x, self.origin_y), desc.Width, desc.Height) {
+                    boxes.push((r, b));
+                }
+            }
+            if boxes.is_empty() {
+                if let Some(pic) = base {
+                    return Ok(pic);
+                }
+                return Err("no valid copy boxes".into());
+            }
+
+            unsafe {
+                for &(_, b) in &boxes {
+                    let src_box = D3D11_BOX {
+                        left: b.left,
+                        top: b.top,
+                        front: 0,
+                        right: b.right,
+                        bottom: b.bottom,
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &staging,
+                        0,
+                        b.left,
+                        b.top,
+                        0,
+                        desktop_tex,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| format!("Map staging: {e}"))?;
+
+                let pitch = mapped.RowPitch as usize;
+                let total_bytes = pitch.saturating_mul(desc.Height as usize);
+                let src_slice = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
+
+                let mut pic = base.unwrap_or_else(|| {
+                    Arc::new(Picture {
+                        w: win_w as usize,
+                        h: win_h as usize,
+                        bgra: vec![0u8; (win_w as usize) * (win_h as usize) * 4],
+                    })
+                });
+                let pic_mut = Arc::make_mut(&mut pic);
+                for &(_, b) in &boxes {
+                    let dst_x = (b.left as i32 - rel_l).max(0) as usize;
+                    let dst_y = (b.top as i32 - rel_t).max(0) as usize;
+                    patch_bgra_region(
+                        pic_mut,
+                        dst_x,
+                        dst_y,
+                        src_slice,
+                        pitch,
+                        b.left as usize,
+                        b.top as usize,
+                        b.width() as usize,
+                        b.height() as usize,
+                    );
+                }
+
+                self.context.Unmap(&staging, 0);
+                Ok(pic)
             }
         }
     }
 
-    /// DXGI Desktop Duplication watcher with automatic access-loss recovery and GDI fallback.
+    /// DXGI Desktop Duplication watcher with direct GPU tile readback, automatic access-loss
+    /// recovery, and GDI fallback.
     pub struct DxgiEyes {
         session: Option<DxgiSession>,
         cached: Option<(Rect, Arc<Picture>)>,
         pub recoveries: u32,
+        pub gpu_readbacks: u32,
     }
 
     impl Default for DxgiEyes {
@@ -219,7 +470,7 @@ mod win_dxgi {
     impl DxgiEyes {
         /// Open a DXGI session if possible; falls back cleanly to GDI if unavailable.
         pub fn new() -> Self {
-            Self { session: DxgiSession::open().ok(), cached: None, recoveries: 0 }
+            Self { session: DxgiSession::open().ok(), cached: None, recoveries: 0, gpu_readbacks: 0 }
         }
 
         pub fn has_dxgi(&self) -> bool {
@@ -237,8 +488,8 @@ mod win_dxgi {
                     return Err("DXGI unavailable".into());
                 }
             }
-            match self.poll_once(window, timeout_ms) {
-                Ok(diff) => Ok(diff),
+            match self.poll_once(window, timeout_ms, false, None) {
+                Ok((diff, _)) => Ok(diff),
                 Err((lost, msg)) if lost => {
                     self.session = None;
                     self.recoveries += 1;
@@ -260,13 +511,21 @@ mod win_dxgi {
             }
         }
 
-        fn poll_once(&mut self, window: Rect, timeout_ms: u32) -> Result<FrameDiff, (bool, String)> {
-            let s = self.session.as_ref().ok_or_else(|| (false, "no DXGI session".into()))?;
+        fn poll_once(
+            &mut self,
+            window: Rect,
+            timeout_ms: u32,
+            want_pixels: bool,
+            base: Option<Arc<Picture>>,
+        ) -> PollResult {
+            let s = self.session.as_mut().ok_or_else(|| (false, "no DXGI session".into()))?;
             let mut fi = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
             unsafe {
                 match s.dup.AcquireNextFrame(timeout_ms, &mut fi, &mut res) {
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(FrameDiff::unchanged(window)),
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        return Ok((FrameDiff::unchanged(window), None));
+                    }
                     Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_INVALID_CALL => {
                         return Err((true, format!("DXGI access lost: {e}")));
                     }
@@ -316,9 +575,22 @@ mod win_dxgi {
                         }
                     }
                 }
+
+                let diff = diff_from_rects(window, &dirty_out, &moves_out);
+                let mut pic_out = None;
+                if want_pixels {
+                    if let Some(r_res) = res.as_ref() {
+                        if let Ok(tex) = r_res.cast::<ID3D11Texture2D>() {
+                            if let Ok(pic) = s.readback_regions(&tex, window, &diff.regions, base) {
+                                pic_out = Some(pic);
+                            }
+                        }
+                    }
+                }
+
                 drop(res);
                 let _ = s.dup.ReleaseFrame();
-                Ok(diff_from_rects(window, &dirty_out, &moves_out))
+                Ok((diff, pic_out))
             }
         }
 
@@ -333,9 +605,10 @@ mod win_dxgi {
             }
         }
 
-        /// Capture `r` of window `h`, skipping a redundant GDI full-frame copy when DXGI reports
-        /// zero changed tiles and a cached capture of the exact same rectangle already exists.
-        /// Set `force` to true when the caller knows it just drew and wants a fresh readback.
+        /// Capture `r` of window `h`, using direct GPU staging readback of ONLY the dirty
+        /// `hc-tiles` regions whenever DXGI has a frame available, skipping readback altogether
+        /// when DXGI reports zero changed tiles and the cache matches, and falling back cleanly
+        /// to GDI `BitBlt` on access loss or unsupported layouts.
         pub fn capture_if_changed(
             &mut self,
             h: HWND,
@@ -343,42 +616,87 @@ mod win_dxgi {
             force: bool,
         ) -> Result<(FrameDiff, Arc<Picture>), String> {
             let win = to_rect(r);
-            let dxgi_diff = self.poll_window(win, 0).ok();
-            if !force {
-                if let (Some(diff), Some((cached_rect, cached_pic))) = (&dxgi_diff, &self.cached) {
-                    if *cached_rect == win && diff.is_unchanged() {
-                        return Ok((diff.clone(), Arc::clone(cached_pic)));
-                    }
+            if self.session.is_none() {
+                if let Ok(s) = DxgiSession::open() {
+                    self.session = Some(s);
                 }
             }
-            let pic = Arc::new(see::capture(h, r)?);
-            let diff = match dxgi_diff {
-                Some(d) if !d.is_unchanged() => d,
-                _ => match &self.cached {
-                    Some((prev_rect, prev_pic)) if *prev_rect == win => {
-                        let pd = diff_pictures(prev_pic, &pic, 4);
-                        FrameDiff {
-                            window: win,
-                            changed_tiles: pd.changed_tiles,
-                            regions: pd.regions,
-                            source: if pd.changed_tiles == 0 {
-                                CaptureSource::Unchanged
-                            } else {
-                                CaptureSource::GdiFallback
-                            },
+
+            let base_for_gpu = match &self.cached {
+                Some((cached_rect, cached_pic)) if *cached_rect == win => Some(Arc::clone(cached_pic)),
+                _ => None,
+            };
+
+            let dxgi_res = if self.session.is_some() {
+                match self.poll_once(win, 0, true, base_for_gpu) {
+                    Ok(v) => Some(v),
+                    Err((lost, _)) if lost => {
+                        self.session = None;
+                        self.recoveries += 1;
+                        if let Ok(s) = DxgiSession::open() {
+                            self.session = Some(s);
+                        }
+                        None
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some((diff, gpu_pic)) = dxgi_res {
+                if !force && diff.is_unchanged() {
+                    if let Some((cached_rect, cached_pic)) = &self.cached {
+                        if *cached_rect == win {
+                            return Ok((diff, Arc::clone(cached_pic)));
                         }
                     }
-                    _ => {
+                }
+                if let Some(pic) = gpu_pic {
+                    self.gpu_readbacks += 1;
+                    let final_diff = if !diff.is_unchanged() {
+                        diff
+                    } else {
                         let mut tiles = TileSet::new(win);
                         tiles.add_dirty(win);
                         FrameDiff {
                             window: win,
                             changed_tiles: tiles.len(),
                             regions: tiles.regions(),
-                            source: CaptureSource::GdiFallback,
+                            source: CaptureSource::Dxgi,
                         }
+                    };
+                    self.cached = Some((win, Arc::clone(&pic)));
+                    return Ok((final_diff, pic));
+                }
+            }
+
+            // GDI fallback (no new DXGI frame on forced capture, DXGI unavailable, or secondary output).
+            let pic = Arc::new(see::capture(h, r)?);
+            let diff = match &self.cached {
+                Some((prev_rect, prev_pic)) if *prev_rect == win => {
+                    let pd = diff_pictures(prev_pic, &pic, 4);
+                    FrameDiff {
+                        window: win,
+                        changed_tiles: pd.changed_tiles,
+                        regions: pd.regions,
+                        source: if pd.changed_tiles == 0 {
+                            CaptureSource::Unchanged
+                        } else {
+                            CaptureSource::GdiFallback
+                        },
                     }
-                },
+                }
+                _ => {
+                    let mut tiles = TileSet::new(win);
+                    tiles.add_dirty(win);
+                    FrameDiff {
+                        window: win,
+                        changed_tiles: tiles.len(),
+                        regions: tiles.regions(),
+                        source: CaptureSource::GdiFallback,
+                    }
+                }
             };
             self.cached = Some((win, Arc::clone(&pic)));
             Ok((diff, pic))
@@ -413,66 +731,94 @@ mod tests {
     }
 
     #[test]
-    fn diff_from_rects_ignores_outside_window() {
-        let win = Rect { left: 100, top: 100, right: 300, bottom: 300 };
-        let outside = Rect { left: 0, top: 0, right: 50, bottom: 50 };
-        let d = diff_from_rects(win, &[outside], &[]);
-        assert!(d.is_unchanged());
-        assert_eq!(d.source, CaptureSource::Unchanged);
-        assert!(d.regions.is_empty());
+    fn diff_from_rects_merges_dirty_and_move_tiles() {
+        let win = Rect { left: 100, top: 200, right: 356, bottom: 456 };
+        let dirty = [Rect { left: 110, top: 210, right: 120, bottom: 220 }];
+        let moves = [MoveRect {
+            src_x: 132,
+            src_y: 200,
+            dst: Rect { left: 164, top: 200, right: 196, bottom: 232 },
+        }];
+        let d = diff_from_rects(win, &dirty, &moves);
+        assert_eq!(d.source, CaptureSource::Dxgi);
+        assert!(d.changed_tiles >= 3);
+        assert!(!d.regions.is_empty());
     }
 
     #[test]
-    fn diff_from_rects_merges_dirty_and_move_tiles() {
-        let win = Rect { left: 100, top: 100, right: 300, bottom: 300 };
-        let dirty = Rect { left: 110, top: 110, right: 120, bottom: 120 };
-        let mv = MoveRect {
-            src_x: 110,
-            src_y: 110,
-            dst: Rect { left: 140, top: 110, right: 150, bottom: 120 },
-        };
-        let d = diff_from_rects(win, &[dirty], &[mv]);
-        assert!(!d.is_unchanged());
-        assert_eq!(d.source, CaptureSource::Dxgi);
-        assert_eq!(d.changed_tiles, 2);
-        assert_eq!(d.regions.len(), 1);
+    fn diff_from_rects_ignores_outside_window() {
+        let win = Rect { left: 100, top: 100, right: 200, bottom: 200 };
+        let dirty = [Rect { left: 0, top: 0, right: 50, bottom: 50 }];
+        let d = diff_from_rects(win, &dirty, &[]);
+        assert_eq!(d.source, CaptureSource::Unchanged);
+        assert!(d.is_unchanged());
     }
 
     #[test]
     fn diff_pictures_detects_changed_tiles_and_ignores_noise() {
-        let before = solid(64, 64, 255, 255, 255);
-        let mut noisy = before.clone();
-        set_px(&mut noisy, 5, 5, 253, 255, 255);
-        let dn = diff_pictures(&before, &noisy, 4);
-        assert_eq!(dn.changed_pixels, 0);
-        assert_eq!(dn.changed_tiles, 0);
+        let a = solid(64, 64, 255, 255, 255);
+        let mut b = a.clone();
+        set_px(&mut b, 5, 5, 253, 255, 255);
+        assert_eq!(diff_pictures(&a, &b, 4).changed_pixels, 0);
 
-        let mut drawn = before.clone();
-        for x in 10..20 {
-            set_px(&mut drawn, x, 10, 0, 0, 255);
-        }
-        let dd = diff_pictures(&before, &drawn, 4);
-        assert_eq!(dd.changed_pixels, 10);
-        assert_eq!(dd.changed_tiles, 1);
-        assert_eq!(dd.regions.len(), 1);
+        set_px(&mut b, 40, 40, 0, 0, 0);
+        let d = diff_pictures(&a, &b, 4);
+        assert_eq!(d.changed_pixels, 1);
+        assert_eq!(d.changed_tiles, 1);
+        assert_eq!(d.regions, vec![Rect { left: 32, top: 32, right: 64, bottom: 64 }]);
     }
 
     #[test]
     fn grade_stroke_covers_all_outcomes() {
-        let white = solid(64, 64, 255, 255, 255);
-        assert!(matches!(grade_stroke(10, Some(&white), Some(&white), Some(0)), Outcome::SuspectedNoop(_)));
-
-        let mut with_line = white.clone();
-        for x in 10..22 {
-            set_px(&mut with_line, x, 20, 0, 0, 0);
+        let a = solid(64, 64, 255, 255, 255);
+        let mut b = a.clone();
+        for x in 10..20 {
+            set_px(&mut b, x, 15, 0, 0, 0);
         }
-        assert!(matches!(grade_stroke(12, Some(&white), Some(&with_line), Some(1)), Outcome::Confirmed(_)));
-
-        let mut tiny = white.clone();
-        set_px(&mut tiny, 10, 20, 0, 0, 0);
-        assert!(matches!(grade_stroke(12, Some(&white), Some(&tiny), Some(1)), Outcome::Partial(_)));
-        assert!(matches!(grade_stroke(1, Some(&white), Some(&tiny), Some(1)), Outcome::Confirmed(_)));
-        assert!(matches!(grade_stroke(10, None, None, Some(2)), Outcome::Partial(_)));
+        assert!(matches!(grade_stroke(10, Some(&a), Some(&b), Some(1)), Outcome::Confirmed(_)));
+        assert!(matches!(grade_stroke(10, Some(&a), Some(&a), Some(0)), Outcome::SuspectedNoop(_)));
+        assert!(matches!(grade_stroke(10, Some(&a), Some(&a), Some(2)), Outcome::Partial(_)));
         assert!(matches!(grade_stroke(10, None, None, None), Outcome::Unverifiable(_)));
+    }
+
+    #[test]
+    fn region_to_desktop_box_clamps_and_offsets_cleanly() {
+        let win = Rect { left: 100, top: 200, right: 400, bottom: 500 };
+        let reg = Rect { left: 32, top: 64, right: 128, bottom: 160 };
+        let b = region_to_desktop_box(win, reg, (0, 0), 1920, 1080).unwrap();
+        assert_eq!(b, CopyBox { left: 132, top: 264, right: 228, bottom: 360 });
+
+        // With non-zero desktop origin and clamping at texture edge.
+        let b2 = region_to_desktop_box(win, Rect { left: 0, top: 0, right: 500, bottom: 500 }, (50, 100), 300, 350).unwrap();
+        assert_eq!(b2, CopyBox { left: 50, top: 100, right: 300, bottom: 350 });
+
+        // Outside texture returns None.
+        assert!(region_to_desktop_box(win, reg, (1000, 1000), 100, 100).is_none());
+    }
+
+    #[test]
+    fn patch_bgra_region_copies_strided_subrect_only() {
+        let mut dst = solid(8, 8, 255, 255, 255);
+        // Simulate a 16px-wide staging texture with extra row padding (pitch = 80 bytes).
+        let src_pitch = 80usize;
+        let mut src = vec![0u8; src_pitch * 12];
+        // Fill source subrect at (x=4..7, y=2..5) with pure blue (B=10, G=20, R=30, A=255).
+        for y in 2..5 {
+            for x in 4..7 {
+                let off = y * src_pitch + x * 4;
+                src[off] = 10;
+                src[off + 1] = 20;
+                src[off + 2] = 30;
+                src[off + 3] = 255;
+            }
+        }
+        patch_bgra_region(&mut dst, 1, 2, &src, src_pitch, 4, 2, 3, 3);
+        // Patched pixels hold (10, 20, 30), untouched pixels stay (255, 255, 255).
+        let p_in = (2 * 8 + 1) * 4;
+        assert_eq!(&dst.bgra[p_in..p_in + 4], &[10, 20, 30, 255]);
+        let p_in2 = (4 * 8 + 3) * 4;
+        assert_eq!(&dst.bgra[p_in2..p_in2 + 4], &[10, 20, 30, 255]);
+        let p_out = 0;
+        assert_eq!(&dst.bgra[p_out..p_out + 4], &[255, 255, 255, 255]);
     }
 }

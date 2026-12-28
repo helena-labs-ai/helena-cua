@@ -109,7 +109,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "helena_look",
-            "description": "Capture a target window as a PNG image (full window, dirty 32px tile bounding box, or explicit x/y/w/h crop) using DXGI GPU readback with GDI fallback. Only windows opened by this session (via helena_act 'open') or their dialogs are allowed; any other window is refused.",
+            "description": "Capture a target window as a PNG image (full window, dirty 32px tile bounding box, or explicit x/y/w/h crop) using DXGI GPU readback with GDI fallback. Only windows opened by this session (via helena_act 'open') or their dialogs are allowed; any other window is refused. In this isolated mode, screenshots of Explorer (CabinetWClass) and file dialogs (#32770) are also refused, even for session windows, to prevent leaking filenames.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -303,6 +303,22 @@ pub fn serve_stdio<R: BufRead, W: Write, B: ToolBackend>(
     Ok(())
 }
 
+/// Why helena_look refuses Explorer and file dialogs in an isolated MCP session.
+pub const LOOK_FORBIDDEN_CLASS: &str =
+    "refused: screenshots of Explorer and file dialogs are refused in isolated mode to prevent leaking filenames";
+
+/// Pure class check for helena_look in isolated MCP mode: Explorer windows (CabinetWClass)
+/// and file/common dialogs (#32770) show filenames that the UI Automation text already filters
+/// out, so their screenshots are refused even when the window belongs to the session.
+/// Returns the refusal message, or None when the class may be captured.
+pub fn look_forbidden_class(class: &str) -> Option<&'static str> {
+    if class.eq_ignore_ascii_case("CabinetWClass") || class == "#32770" {
+        Some(LOOK_FORBIDDEN_CLASS)
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
 mod win_backend {
     use super::*;
@@ -314,7 +330,7 @@ mod win_backend {
     use hc_tiles::Rect;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetAncestor, GetWindowRect, IsWindow, IsWindowVisible, GA_ROOTOWNER,
+        EnumWindows, GetAncestor, GetWindowRect, IsWindow, IsWindowVisible, GA_ROOT, GA_ROOTOWNER,
     };
 
     #[derive(Debug, Clone)]
@@ -506,6 +522,20 @@ elements:
                     let h = resolve_target(args)?;
                     if !self.is_ours(h) {
                         return Ok(ToolResult::error_text(NOT_OURS));
+                    }
+                    // Isolated MCP mode: never screenshot Explorer or a file dialog (filenames leak).
+                    // Checked on the target and on its root / root owner, before any capture or focus change.
+                    if self.desk.isolate_session {
+                        let root = unsafe { GetAncestor(h, GA_ROOT) };
+                        let owner = unsafe { GetAncestor(h, GA_ROOTOWNER) };
+                        for w in [h, root, owner] {
+                            if w.0.is_null() {
+                                continue;
+                            }
+                            if let Some(why) = look_forbidden_class(&class(w)) {
+                                return Ok(ToolResult::error_text(why));
+                            }
+                        }
                     }
                     let mode = match args.get("mode") {
                         None | Some(Value::Null) => "full",
@@ -878,6 +908,24 @@ mod tests {
             let lt = listed.content[0]["text"].as_str().expect("text content");
             let lv: Value = serde_json::from_str(lt).expect("json payload");
             assert_eq!(lv["windows"], json!([]), "refused window must not become ours: {lt}");
+        }
+    }
+
+    #[test]
+    fn look_refuses_explorer_and_file_dialog_classes() {
+        use super::{look_forbidden_class, LOOK_FORBIDDEN_CLASS};
+        assert_eq!(look_forbidden_class("CabinetWClass"), Some(LOOK_FORBIDDEN_CLASS));
+        // Win32 class names are matched case-insensitively for Explorer.
+        assert_eq!(look_forbidden_class("cabinetwclass"), Some(LOOK_FORBIDDEN_CLASS));
+        assert_eq!(look_forbidden_class("#32770"), Some(LOOK_FORBIDDEN_CLASS));
+        assert!(LOOK_FORBIDDEN_CLASS.contains("filenames"));
+    }
+
+    #[test]
+    fn look_allows_normal_app_classes() {
+        use super::look_forbidden_class;
+        for c in ["MSPaintApp", "Notepad", "Outlook Host", "ExploreWClass", ""] {
+            assert_eq!(look_forbidden_class(c), None, "{c} should be capturable");
         }
     }
 }

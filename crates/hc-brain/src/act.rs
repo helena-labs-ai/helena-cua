@@ -37,7 +37,7 @@ impl Desk {
         if app == App::Outlook && !outlook_allows(a) {
             return Outcome::Refused("in Outlook only move #N FOLDER is allowed".into());
         }
-        if let App::Game(_) = app {
+        if let App::Game(name) = app {
             let Action::Key(k) = a else {
                 return Outcome::Refused("in a game only the arrows, space and wait are allowed".into());
             };
@@ -48,8 +48,8 @@ impl Desk {
                 return Outcome::Refused("our window left the front".into());
             }
             chord(&parse_chord(k).expect("every listed key parses"));
-            // The game drops a move that comes less than 200 ms after the one before.
-            std::thread::sleep(MS(220));
+            let pause = crate::GAMES.iter().find(|g| g.name == name).map_or(0, |g| g.pause_ms);
+            std::thread::sleep(MS(pause));
             return Outcome::Unverifiable("sent to the game: look to see its effect".into());
         }
         if matches!(a, Action::Key(k) if crate::GAME_KEYS.contains(&k.as_str())) {
@@ -90,11 +90,13 @@ impl Desk {
                 });
             }
             App::Game(name) => {
-                let wanted = crate::GAMES.iter().find(|g| g.0 == name).map_or("", |g| g.1);
+                let Some(game) = crate::GAMES.iter().find(|g| g.name == name) else {
+                    return Outcome::Refused("unknown game".into());
+                };
                 let old = windows_of("Chrome_WidgetWin_1");
                 let profile = std::env::temp_dir().join("helena-cua-game");
                 let started = Command::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-                    .arg(format!("--app=https://helena-labs-ai.github.io/gaming/{name}/index.html"))
+                    .arg(format!("--app={}", game.url))
                     .arg(format!("--user-data-dir={}", profile.display()))
                     .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--window-size=900,900", "--window-position=60,40"])
                     .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
@@ -103,7 +105,7 @@ impl Desk {
                 }
                 wait_until(MS(15000), || {
                     raw = windows_of("Chrome_WidgetWin_1").into_iter()
-                        .find(|w| !old.contains(w) && title(HWND(*w as *mut _)).starts_with(wanted))
+                        .find(|w| !old.contains(w) && title(HWND(*w as *mut _)).starts_with(game.title))
                         .unwrap_or(0);
                     raw != 0
                 });

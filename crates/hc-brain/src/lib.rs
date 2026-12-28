@@ -144,9 +144,21 @@ pub fn outlook_allows(a: &Action) -> bool {
     matches!(a, Action::Move(..))
 }
 
-/// Games that may be opened: name, window title. The address is built from the name, never given
-/// by the model.
-pub const GAMES: &[(&str, &str)] = &[("pixel-pursuit", "Pixel Pursuit")];
+/// A game that may be opened. The address is fixed here, never given by the model.
+#[derive(Debug)]
+pub struct Game {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub url: &'static str,
+    /// Wait after each key, for a game that drops moves coming too fast.
+    pub pause_ms: u64,
+}
+
+pub const GAMES: &[Game] = &[
+    Game { name: "pixel-pursuit", title: "Pixel Pursuit", url: "https://helena-labs-ai.github.io/gaming/pixel-pursuit/index.html", pause_ms: 220 },
+    // Test copy without the public leaderboard, served on this PC only.
+    Game { name: "pacman", title: "Pacman Arcade", url: "http://127.0.0.1:7801/projects/gaming_check/pacman_cua/index.html", pause_ms: 0 },
+];
 
 const GAME_KEYS: &[&str] = &["up", "down", "left", "right"];
 
@@ -185,8 +197,8 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
             "outlook" => Ok(Action::Open(App::Outlook)),
             g if g.starts_with("game ") => GAMES
                 .iter()
-                .find(|(name, _)| *name == g[5..].trim())
-                .map(|(name, _)| Action::Open(App::Game(name)))
+                .find(|x| x.name == g[5..].trim())
+                .map(|x| Action::Open(App::Game(x.name)))
                 .ok_or(format!("game not allowed: {:?}", &g[5..])),
             a => Err(format!("application not allowed: {a:?}")),
         },

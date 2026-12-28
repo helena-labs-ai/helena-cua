@@ -1,7 +1,8 @@
+
 //! Windows half, hands: each gesture passes the guard, is sent, then its effect is read back.
 
 use crate::desk::{class, now, paints, short, windows_of, Desk, OWN_ESC};
-use crate::{diff, is_fill_tool, is_save_button, may_enter, may_press, may_save, outlook_allows, Action, App, Place};
+use crate::{diff, is_fill_tool, is_save_button, may_enter_with_judge, may_press, may_save, outlook_allows, Action, App, Place};
 use hc_hands::{mouse, parse_chord, shell, win::*, Outcome};
 use hc_uia::{check_typed, decide, win::{describe, find_window}, Element, Key, Role, TypeCheck, Verdict};
 use std::path::Path;
@@ -166,7 +167,28 @@ impl Desk {
         match k {
             "enter" => {
                 let name = if place == Place::Dialog { self.file_name(h) } else { None };
-                let r = may_enter(focus.as_ref(), place, name.as_deref(), |v| Path::new(v).is_dir(), |v| Path::new(v).exists());
+                let assessment = if matches!(decide(Key::Enter, focus.as_ref()), Verdict::Judge(_)) {
+                    if let Some(judge) = self.enter_judge.as_ref() {
+                        let mut wr = RECT::default();
+                        let frame_png: Option<Vec<u8>> = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut wr).is_ok() }
+                            .then(|| hc_hands::see::capture(h, wr).ok())
+                            .flatten()
+                            .and_then(|p| crate::pic::png(p.w, p.h, &p.bgra).ok());
+                        frame_png.and_then(|png| judge(focus.as_ref(), &png))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let r = may_enter_with_judge(
+                    focus.as_ref(),
+                    place,
+                    name.as_deref(),
+                    assessment.as_ref(),
+                    |v| Path::new(v).is_dir(),
+                    |v| Path::new(v).exists(),
+                );
                 if let Err(why) = r {
                     return Outcome::Refused(why);
                 }
@@ -419,12 +441,24 @@ impl Desk {
         }
         let px: Vec<(i32, i32)> =
             pts.iter().map(|&(x, y)| (r.left + x.round() as i32, r.top + y.round() as i32)).collect();
+        let win_rect = hc_tiles::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        self.eyes.drain(win_rect);
+        let before = hc_hands::see::capture(h, r).ok();
         let t = Instant::now();
         let res = mouse::drag(h, &px);
         self.mouse_ms += t.elapsed().as_millis();
         self.drawn = true;
         match res {
-            Ok(()) => Outcome::Unverifiable(format!("{} points sent to the canvas", px.len())),
+            Ok(()) => {
+                std::thread::sleep(MS(60));
+                let dxgi_diff = self.eyes.poll_window(win_rect, 40).ok();
+                let dxgi_tiles = dxgi_diff.as_ref().map(|d| d.changed_tiles);
+                if let Some(d) = dxgi_diff {
+                    self.last_diff = Some(d);
+                }
+                let after = hc_hands::see::capture(h, r).ok();
+                hc_hands::eyes::grade_stroke(px.len(), before.as_ref(), after.as_ref(), dxgi_tiles)
+            }
             Err(why) => Outcome::Refused(why),
         }
     }
@@ -445,3 +479,4 @@ pub(crate) fn activate(e: &IUIAutomationElement) -> bool {
         }
     }
 }
+

@@ -1,3 +1,4 @@
+
 //! hc-brain — the model picks gestures in a tiny line language; this half (pure logic, tested
 //! anywhere) parses them and holds the rules that do not depend on the model's good will.
 
@@ -256,18 +257,60 @@ pub fn is_save_button(e: &Element) -> bool {
     !e.role.is_text_input() && !has(&["ouvrir", "open"]) && (e.automation_id == "1" || has(&["enregistrer", "save"]))
 }
 
-/// May the model press Enter? Only where `decide` allows it outright: "judge" counts as no,
-/// because no judge is wired.
-pub fn may_enter(
+/// Maximum risk score allowed for an automatic Enter when `decide` returns `Verdict::Judge`.
+pub const ENTER_RISK_MAX: f32 = 0.05;
+
+/// Assessment produced by a risk judge that evaluated the current screen/context.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RiskAssessment {
+    /// Risk score in [0.0, 1.0]. Only strictly below `ENTER_RISK_MAX` (0.05) passes automatically.
+    pub risk: f32,
+    /// True only if the judge actually saw a visual frame of the screen.
+    pub saw_frame: bool,
+    /// Short explanation from the judge.
+    pub reason: String,
+}
+
+impl RiskAssessment {
+    /// Parse a JSON object like `{"risk": 0.02, "reason": "search bar"}` returned by a vision judge.
+    pub fn parse_json(raw: &str, saw_frame: bool) -> Result<Self, String> {
+        let v: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|e| format!("invalid judge json: {e}"))?;
+        let risk = v.get("risk").and_then(|x| x.as_f64()).ok_or("missing numeric risk")? as f32;
+        if !risk.is_finite() || !(0.0..=1.0).contains(&risk) {
+            return Err(format!("risk out of [0, 1]: {risk}"));
+        }
+        let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        Ok(Self { risk, saw_frame, reason })
+    }
+}
+
+/// May the model press Enter?
+/// - `Verdict::Allow`: allowed (subject to Explorer/Dialog guards below).
+/// - `Verdict::Ask`: always refused; a human must confirm, regardless of any judge.
+/// - `Verdict::Judge`: allowed only if a judge saw the frame and rated the risk strictly below 0.05.
+pub fn may_enter_with_judge(
     focus: Option<&Element>,
     place: Place,
     file_name: Option<&str>,
+    judge: Option<&RiskAssessment>,
     is_dir: impl Fn(&str) -> bool,
     exists: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     match decide(Key::Enter, focus) {
         Verdict::Allow(_) => {}
-        v => return Err(format!("needs a person: {}", v.reason())),
+        Verdict::Ask(why) => return Err(format!("needs a person: {why}")),
+        Verdict::Judge(why) => match judge {
+            None => return Err(format!("needs a person: {why} (no risk judge)")),
+            Some(a) if !a.saw_frame => return Err(format!("needs a person: {why} (judge did not see a frame)")),
+            Some(a) if !a.risk.is_finite() || a.risk < 0.0 || a.risk >= ENTER_RISK_MAX => {
+                let extra = if a.reason.is_empty() { String::new() } else { format!(": {}", a.reason) };
+                return Err(format!(
+                    "needs a person: {why} (risk {:.3} >= {:.2}{extra})",
+                    a.risk, ENTER_RISK_MAX
+                ));
+            }
+            Some(_) => {}
+        },
     }
     let value = focus.and_then(|e| e.value.clone()).unwrap_or_default();
     match place {
@@ -275,6 +318,17 @@ pub fn may_enter(
         Place::Dialog => may_save(file_name, exists),
         _ => Ok(()),
     }
+}
+
+/// Convenience wrapper without a risk judge (`Verdict::Judge` is refused).
+pub fn may_enter(
+    focus: Option<&Element>,
+    place: Place,
+    file_name: Option<&str>,
+    is_dir: impl Fn(&str) -> bool,
+    exists: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    may_enter_with_judge(focus, place, file_name, None, is_dir, exists)
 }
 
 /// Dragging with the fill tool floods the picture instead of drawing. Reads the canvas line.
@@ -291,3 +345,4 @@ pub fn diff(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests;
+

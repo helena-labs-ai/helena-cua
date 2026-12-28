@@ -6,6 +6,8 @@
 
 pub use hc_uia::TypeCheck;
 
+pub mod eyes;
+
 #[cfg(windows)]
 pub mod mouse;
 #[cfg(windows)]

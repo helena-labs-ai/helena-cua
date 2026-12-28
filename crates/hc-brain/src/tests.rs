@@ -1,3 +1,4 @@
+
 use super::*;
 
 fn el(name: &str, role: Role, value: &str) -> Element {
@@ -164,4 +165,48 @@ fn lines_come_out_while_the_model_writes() {
     s.feed(&end).unwrap();
     assert_eq!((s.line().as_deref(), s.line().as_deref(), s.line()), (Some("open notepad"), Some("type C:\\a.txt"), None));
     assert!(claude::Stream::default().feed(&serde_json::json!({"type": "result", "is_error": true})).is_err());
+}
+
+#[test]
+fn enter_risk_judge_rules() {
+    let dir = |_: &str| true;
+    let ambig = el("OK", Role::Button, "");
+    let risky = el("Envoyer", Role::Button, "");
+    let low = RiskAssessment { risk: 0.02, saw_frame: true, reason: "harmless confirm".into() };
+    let border = RiskAssessment { risk: 0.05, saw_frame: true, reason: "at threshold".into() };
+    let high = RiskAssessment { risk: 0.25, saw_frame: true, reason: "unclear dialog".into() };
+    let blind = RiskAssessment { risk: 0.0, saw_frame: false, reason: "no screenshot".into() };
+    let nan = RiskAssessment { risk: f32::NAN, saw_frame: true, reason: "bad score".into() };
+    let neg = RiskAssessment { risk: -0.01, saw_frame: true, reason: "bad score".into() };
+
+    // Ambiguous button (Verdict::Judge) passes only with saw_frame && 0.0 <= risk < 0.05
+    assert!(may_enter_with_judge(Some(&ambig), Place::Other, None, Some(&low), dir, |_| false).is_ok());
+    assert!(may_enter_with_judge(None, Place::Other, None, Some(&low), dir, |_| false).is_ok());
+
+    // Refused when no judge, blind judge, >= 0.05, negative, or NaN
+    assert!(may_enter_with_judge(Some(&ambig), Place::Other, None, None, dir, |_| false).is_err());
+    assert!(may_enter_with_judge(Some(&ambig), Place::Other, None, Some(&blind), dir, |_| false).is_err());
+    assert!(may_enter_with_judge(Some(&ambig), Place::Other, None, Some(&border), dir, |_| false).is_err());
+    assert!(may_enter_with_judge(Some(&ambig), Place::Other, None, Some(&high), dir, |_| false).is_err());
+    assert!(may_enter_with_judge(Some(&ambig), Place::Other, None, Some(&nan), dir, |_| false).is_err());
+    assert!(may_enter_with_judge(Some(&ambig), Place::Other, None, Some(&neg), dir, |_| false).is_err());
+
+    // High-risk target (Verdict::Ask) NEVER passes even with risk = 0.0 and saw_frame = true
+    let zero = RiskAssessment { risk: 0.0, saw_frame: true, reason: "trying to bypass".into() };
+    assert!(may_enter_with_judge(Some(&risky), Place::Other, None, Some(&zero), dir, |_| false).is_err());
+
+    // Dialog overwrite guard still refuses even when judge says risk < 0.05
+    assert!(may_enter_with_judge(Some(&ambig), Place::Dialog, Some("C:\\a.txt"), Some(&low), dir, |_| true).is_err());
+}
+
+#[test]
+fn risk_assessment_json_parsing() {
+    let ok = RiskAssessment::parse_json(r#"{"risk": 0.01, "reason": "search box"}"#, true).unwrap();
+    assert_eq!(ok.risk, 0.01);
+    assert!(ok.saw_frame);
+    assert_eq!(ok.reason, "search box");
+
+    assert!(RiskAssessment::parse_json(r#"{"risk": 1.5, "reason": "oob"}"#, true).is_err());
+    assert!(RiskAssessment::parse_json(r#"{"reason": "missing risk"}"#, true).is_err());
+    assert!(RiskAssessment::parse_json("not json", true).is_err());
 }

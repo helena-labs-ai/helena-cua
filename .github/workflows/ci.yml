@@ -6,5 +6,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked
       - run: cargo build --workspace --release --locked
       - run: cargo test --workspace --release --locked

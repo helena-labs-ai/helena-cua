@@ -108,6 +108,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "hc-hands",
+ "hc-tiles",
  "hc-uia",
  "png",
  "serde_json",
@@ -119,6 +120,7 @@ dependencies = [
 name = "hc-hands"
 version = "0.1.0"
 dependencies = [
+ "hc-tiles",
  "hc-uia",
  "windows",
 ]

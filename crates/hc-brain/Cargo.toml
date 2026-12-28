@@ -13,6 +13,7 @@ path = "src/bin/hc_run.rs"
 
 [dependencies]
 hc-uia = { path = "../hc-uia" }
+hc-tiles = { path = "../hc-tiles" }
 hc-hands = { path = "../hc-hands" }
 serde_json = "1"
 ureq = "2"

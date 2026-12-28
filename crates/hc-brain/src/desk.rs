@@ -1,3 +1,4 @@
+
 //! Windows half, eyes: what the model sees, through UI Automation, without a screenshot.
 //! Only windows opened during this run, or dialogs they own, are ever described.
 
@@ -72,6 +73,8 @@ pub(crate) struct Node {
     pub rect: RECT,
 }
 
+pub type EnterJudge = Box<dyn Fn(Option<&hc_uia::Element>, &[u8]) -> Option<crate::RiskAssessment>>;
+
 pub struct Desk {
     pub uia: Uia,
     /// Windows opened during this run.
@@ -92,6 +95,12 @@ pub struct Desk {
     ids: HashMap<String, usize>,
     pub(crate) keys: Vec<String>,
     seen: HashMap<isize, Vec<String>>,
+    /// DXGI dirty-rect watcher (with automatic GDI fallback) backed by `hc-tiles`.
+    pub eyes: hc_hands::eyes::DxgiEyes,
+    /// Most recent 32 px tile diff observed by `eyes`.
+    pub last_diff: Option<hc_hands::eyes::FrameDiff>,
+    /// Optional visual risk judge for ambiguous Enter presses (`Verdict::Judge`).
+    pub enter_judge: Option<EnterJudge>,
 }
 
 fn role_word(ct: i32) -> Option<&'static str> {
@@ -118,7 +127,7 @@ impl Desk {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Desk {
         let uia = Uia::new().expect("UI Automation");
-        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new() }
+        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new(), eyes: hc_hands::eyes::DxgiEyes::new(), last_diff: None, enter_judge: None }
     }
 
     /// The front window, if it is ours or a dialog of ours.
@@ -214,8 +223,11 @@ impl Desk {
             return Err("no canvas in front".into());
         }
         let r = self.canvas(h).ok_or("canvas not found")?;
-        std::thread::sleep(Duration::from_millis(120)); // let Paint show the last stroke
-        let p = hc_hands::see::capture(h, r)?;
+        if self.drawn {
+            std::thread::sleep(Duration::from_millis(120)); // let Paint show the last stroke
+        }
+        let (diff, p) = self.eyes.capture_if_changed(h, r, self.drawn)?;
+        self.last_diff = Some(diff);
         self.drawn = false;
         crate::pic::png(p.w, p.h, &p.bgra)
     }
@@ -255,3 +267,4 @@ impl Desk {
         s
     }
 }
+

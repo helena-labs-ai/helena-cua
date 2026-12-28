@@ -119,6 +119,8 @@ pub enum Action {
     Move(usize, &'static str),
     /// Canvas points; one point is a click.
     Stroke(Vec<(f64, f64)>),
+    /// Hold one arrow for some milliseconds, in a game only.
+    Hold(String, u64),
     Wait(u64),
     Done(String),
     Fail(String),
@@ -158,14 +160,22 @@ pub const GAMES: &[Game] = &[
     Game { name: "pixel-pursuit", title: "Pixel Pursuit", url: "https://helena-labs-ai.github.io/gaming/pixel-pursuit/index.html", pause_ms: 220 },
     // Test copy without the public leaderboard, served on this PC only.
     Game { name: "pacman", title: "Pacman Arcade", url: "http://127.0.0.1:7801/projects/gaming_check/pacman_cua/index.html", pause_ms: 0 },
+    Game { name: "casse-briques", title: "Casse-Briques", url: "https://helena-labs-ai.github.io/gaming/casse-briques/index.html", pause_ms: 0 },
 ];
+
+/// Longest hold: past it, the player must look again.
+pub const HOLD_MAX_MS: u64 = 500;
 
 const GAME_KEYS: &[&str] = &["up", "down", "left", "right"];
 
 /// In a game, arrows, space and waiting are the whole vocabulary: no typing, no shortcut that
 /// could leave the page.
 pub fn game_allows(a: &Action) -> bool {
-    matches!(a, Action::Key(k) if k == "space" || GAME_KEYS.contains(&k.as_str()))
+    match a {
+        Action::Key(k) => k == "space" || GAME_KEYS.contains(&k.as_str()),
+        Action::Hold(k, ms) => GAME_KEYS.contains(&k.as_str()) && *ms <= HOLD_MAX_MS,
+        _ => false,
+    }
 }
 
 /// Is this folder of the tree the one asked for? The inbox has a local name on some accounts.
@@ -205,6 +215,15 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
         "key" => {
             let k = rest.trim().to_ascii_lowercase();
             if KEYS.contains(&k.as_str()) || GAME_KEYS.contains(&k.as_str()) { Ok(Action::Key(k)) } else { Err(format!("key not allowed: {k:?}")) }
+        }
+        "hold" => {
+            let (k, ms) = rest.trim().split_once(' ').ok_or("hold needs ARROW MS")?;
+            let k = k.to_ascii_lowercase();
+            if !GAME_KEYS.contains(&k.as_str()) {
+                return Err(format!("only an arrow can be held: {k:?}"));
+            }
+            let ms = ms.trim().parse::<u64>().map_err(|_| "bad hold time")?;
+            Ok(Action::Hold(k, ms.min(HOLD_MAX_MS)))
         }
         "type" if rest.is_empty() => Err("nothing to type".into()),
         "type" if rest.chars().any(char::is_control) => Err("control character in text".into()),
@@ -283,7 +302,7 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
 pub fn is_prose(line: &str) -> bool {
     let line = line.trim();
     let first = line.split(' ').next().unwrap_or("");
-    let verb = ["open", "key", "type", "press", "focus", "value", "look", "move", "click", "drag", "circle", "wait", "done", "fail"];
+    let verb = ["open", "key", "hold", "type", "press", "focus", "value", "look", "move", "click", "drag", "circle", "wait", "done", "fail"];
     line.split_whitespace().count() >= 5 && first.starts_with(|c: char| c.is_uppercase())
         && !verb.contains(&first.to_lowercase().as_str()) && parse_line(line).is_err()
 }

@@ -7,7 +7,20 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Keys whose scan code needs the extended flag: without it Windows reads the numeric pad.
+fn is_extended(vk: u16) -> bool {
+    matches!(vk, 0x25..=0x28 | 0x2E | 0x5B)
+}
+
+/// A named key carries its scan code, as a real keyboard does: web pages that read
+/// `KeyboardEvent.code` get an empty string without it and ignore the key.
 fn kb(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    let (scan, flags) = if vk != 0 && scan == 0 {
+        let code = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        (code, if is_extended(vk) { flags | KEYEVENTF_EXTENDEDKEY } else { flags })
+    } else {
+        (scan, flags)
+    };
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -26,6 +39,31 @@ pub fn chord(vks: &[u16]) -> bool {
     let mut v: Vec<INPUT> = vks.iter().map(|&k| kb(k, 0, KEYBD_EVENT_FLAGS(0))).collect();
     v.extend(vks.iter().rev().map(|&k| kb(k, 0, KEYEVENTF_KEYUP)));
     send(&v) as usize == v.len()
+}
+
+/// Hold one key for `time`, as long as `h` stays in front. The key is always released, even on a
+/// panic: a key left down would keep acting on whatever window comes next.
+/// Returns false if the window left the front before the end.
+pub fn hold(vk: u16, time: Duration, h: HWND) -> bool {
+    struct Up(u16);
+    impl Drop for Up {
+        fn drop(&mut self) {
+            send(&[kb(self.0, 0, KEYEVENTF_KEYUP)]);
+        }
+    }
+    let _up = Up(vk);
+    let end = Instant::now() + time;
+    send(&[kb(vk, 0, KEYBD_EVENT_FLAGS(0))]);
+    loop {
+        if foreground() != h {
+            return false;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(4)));
+    }
 }
 
 /// Type `text` one character at a time (down, up, pause). Bursts make the Windows 11 Notepad
@@ -89,5 +127,23 @@ pub fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut f: F) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_keys_carry_their_scan_code() {
+        for (vk, scan, ext) in [(0x20u16, 0x39u16, false), (0x25, 0x4B, true), (0x27, 0x4D, true), (0x0D, 0x1C, false)] {
+            let k = unsafe { kb(vk, 0, KEYEVENTF_KEYUP).Anonymous.ki };
+            assert_eq!((k.wVk.0, k.wScan), (vk, scan));
+            assert_eq!(k.dwFlags.contains(KEYEVENTF_EXTENDEDKEY), ext);
+            assert!(k.dwFlags.contains(KEYEVENTF_KEYUP));
+        }
+        // A typed character stays a Unicode packet.
+        let k = unsafe { kb(0, 0xE9, KEYEVENTF_UNICODE).Anonymous.ki };
+        assert_eq!((k.wVk.0, k.wScan, k.dwFlags), (0, 0xE9, KEYEVENTF_UNICODE));
     }
 }

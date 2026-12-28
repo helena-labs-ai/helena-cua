@@ -250,3 +250,16 @@ fn only_listed_games_open_and_only_arrows_play() {
         assert!(!game_allows(&parse_line(no).unwrap()), "{no}");
     }
 }
+
+#[test]
+fn only_an_arrow_is_held_and_never_for_long() {
+    assert_eq!(parse_line("open game casse-briques"), Ok(Action::Open(App::Game("casse-briques"))));
+    assert_eq!(parse_line("hold left 120"), Ok(Action::Hold("left".into(), 120)));
+    assert_eq!(parse_line("hold right 999999"), Ok(Action::Hold("right".into(), HOLD_MAX_MS)));
+    assert!(game_allows(&parse_line("hold left 120").unwrap()));
+    assert!(!game_allows(&Action::Hold("left".into(), HOLD_MAX_MS + 1)));
+    assert!(!outlook_allows(&parse_line("hold left 120").unwrap()));
+    for bad in ["hold", "hold left", "hold ctrl 50", "hold space 50", "hold enter 50", "hold left x", "hold left -5"] {
+        assert!(parse_line(bad).is_err(), "{bad}");
+    }
+}

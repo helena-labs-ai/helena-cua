@@ -149,7 +149,18 @@ pub fn diff_from_rects(window: Rect, dirty: &[Rect], moves: &[MoveRect]) -> Fram
         tiles.add_move(m);
     }
     let changed_tiles = tiles.len();
-    let regions = tiles.regions();
+    // `TileSet` answers in the coordinates of its window, here the desktop: bring them back to the
+    // window, or the readback patches the wrong place and leaves a stale band on the left and top.
+    let regions = tiles
+        .regions()
+        .into_iter()
+        .map(|r| Rect {
+            left: r.left - window.left,
+            top: r.top - window.top,
+            right: r.right - window.left,
+            bottom: r.bottom - window.top,
+        })
+        .collect();
     let source = if changed_tiles == 0 { CaptureSource::Unchanged } else { CaptureSource::Dxgi };
     FrameDiff { window, changed_tiles, regions, source }
 }
@@ -612,14 +623,7 @@ mod win_dxgi {
                     self.recoveries += 1;
                     self.outputs = enumerate_dxgi_outputs();
                     if self.ensure_session_for(window).unwrap_or(false) {
-                        let mut tiles = TileSet::new(window);
-                        tiles.add_dirty(window);
-                        Ok(FrameDiff {
-                            window,
-                            changed_tiles: tiles.len(),
-                            regions: tiles.regions(),
-                            source: CaptureSource::Dxgi,
-                        })
+                        Ok(diff_from_rects(window, &[window], &[]))
                     } else {
                         Err(msg)
                     }
@@ -770,14 +774,7 @@ mod win_dxgi {
                     let final_diff = if !diff.is_unchanged() {
                         diff
                     } else {
-                        let mut tiles = TileSet::new(win);
-                        tiles.add_dirty(win);
-                        FrameDiff {
-                            window: win,
-                            changed_tiles: tiles.len(),
-                            regions: tiles.regions(),
-                            source: CaptureSource::Dxgi,
-                        }
+                        diff_from_rects(win, &[win], &[])
                     };
                     self.cached = Some((win, Arc::clone(&pic)));
                     return Ok((final_diff, pic));
@@ -801,14 +798,7 @@ mod win_dxgi {
                     }
                 }
                 _ => {
-                    let mut tiles = TileSet::new(win);
-                    tiles.add_dirty(win);
-                    FrameDiff {
-                        window: win,
-                        changed_tiles: tiles.len(),
-                        regions: tiles.regions(),
-                        source: CaptureSource::GdiFallback,
-                    }
+                    FrameDiff { source: CaptureSource::GdiFallback, ..diff_from_rects(win, &[win], &[]) }
                 }
             };
             self.cached = Some((win, Arc::clone(&pic)));
@@ -856,6 +846,15 @@ mod tests {
         assert_eq!(d.source, CaptureSource::Dxgi);
         assert!(d.changed_tiles >= 3);
         assert!(!d.regions.is_empty());
+    }
+
+    #[test]
+    fn diff_from_rects_regions_are_window_relative() {
+        let win = Rect { left: 60, top: 40, right: 960, bottom: 940 };
+        let d = diff_from_rects(win, &[Rect { left: 61, top: 41, right: 70, bottom: 50 }], &[]);
+        assert_eq!(d.regions, vec![Rect { left: 0, top: 0, right: 32, bottom: 32 }]);
+        let b = region_to_desktop_box(win, d.regions[0], (0, 0), 1920, 1200).unwrap();
+        assert_eq!(b, CopyBox { left: 60, top: 40, right: 92, bottom: 72 });
     }
 
     #[test]

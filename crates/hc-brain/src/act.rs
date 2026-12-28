@@ -38,19 +38,30 @@ impl Desk {
             return Outcome::Refused("in Outlook only move #N FOLDER is allowed".into());
         }
         if let App::Game(name) = app {
-            let Action::Key(k) = a else {
-                return Outcome::Refused("in a game only the arrows, space and wait are allowed".into());
-            };
             if !crate::game_allows(a) {
                 return Outcome::Refused("in a game only the arrows, space and wait are allowed".into());
             }
             if foreground() != h {
                 return Outcome::Refused("our window left the front".into());
             }
-            chord(&parse_chord(k).expect("every listed key parses"));
+            match a {
+                Action::Key(k) => {
+                    chord(&parse_chord(k).expect("every listed key parses"));
+                }
+                Action::Hold(k, ms) => {
+                    let vk = parse_chord(k).expect("every arrow parses")[0];
+                    if !hold(vk, MS(*ms), h) {
+                        return Outcome::Partial("released early: our window left the front".into());
+                    }
+                }
+                _ => unreachable!("filtered by game_allows"),
+            }
             let pause = crate::GAMES.iter().find(|g| g.name == name).map_or(0, |g| g.pause_ms);
             std::thread::sleep(MS(pause));
             return Outcome::Unverifiable("sent to the game: look to see its effect".into());
+        }
+        if matches!(a, Action::Hold(..)) {
+            return Outcome::Refused("holding a key is only for a game".into());
         }
         if matches!(a, Action::Key(k) if crate::GAME_KEYS.contains(&k.as_str())) {
             return Outcome::Refused("arrows are only for a game".into());
@@ -98,7 +109,7 @@ impl Desk {
                 let started = Command::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
                     .arg(format!("--app={}", game.url))
                     .arg(format!("--user-data-dir={}", profile.display()))
-                    .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--window-size=900,900", "--window-position=60,40"])
+                    .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-features=Translate,msEdgeTranslate", "--window-size=900,900", "--window-position=60,40"])
                     .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
                 if let Err(e) = started {
                     return Outcome::Refused(format!("Edge did not start: {e}"));

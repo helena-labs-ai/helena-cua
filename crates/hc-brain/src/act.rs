@@ -37,6 +37,24 @@ impl Desk {
         if app == App::Outlook && !outlook_allows(a) {
             return Outcome::Refused("in Outlook only move #N FOLDER is allowed".into());
         }
+        if let App::Game(_) = app {
+            let Action::Key(k) = a else {
+                return Outcome::Refused("in a game only the arrows, space and wait are allowed".into());
+            };
+            if !crate::game_allows(a) {
+                return Outcome::Refused("in a game only the arrows, space and wait are allowed".into());
+            }
+            if foreground() != h {
+                return Outcome::Refused("our window left the front".into());
+            }
+            chord(&parse_chord(k).expect("every listed key parses"));
+            // The game drops a move that comes less than 200 ms after the one before.
+            std::thread::sleep(MS(220));
+            return Outcome::Unverifiable("sent to the game: look to see its effect".into());
+        }
+        if matches!(a, Action::Key(k) if crate::GAME_KEYS.contains(&k.as_str())) {
+            return Outcome::Refused("arrows are only for a game".into());
+        }
         let replace = std::mem::take(&mut self.all_selected);
         match a {
             Action::Key(k) => {
@@ -68,6 +86,25 @@ impl Desk {
                 start("mspaint");
                 wait_until(MS(12000), || {
                     raw = paints().into_iter().find(|w| !old.contains(w)).unwrap_or(0);
+                    raw != 0
+                });
+            }
+            App::Game(name) => {
+                let wanted = crate::GAMES.iter().find(|g| g.0 == name).map_or("", |g| g.1);
+                let old = windows_of("Chrome_WidgetWin_1");
+                let profile = std::env::temp_dir().join("helena-cua-game");
+                let started = Command::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+                    .arg(format!("--app=https://helena-labs-ai.github.io/gaming/{name}/index.html"))
+                    .arg(format!("--user-data-dir={}", profile.display()))
+                    .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--window-size=900,900", "--window-position=60,40"])
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                if let Err(e) = started {
+                    return Outcome::Refused(format!("Edge did not start: {e}"));
+                }
+                wait_until(MS(15000), || {
+                    raw = windows_of("Chrome_WidgetWin_1").into_iter()
+                        .find(|w| !old.contains(w) && title(HWND(*w as *mut _)).starts_with(wanted))
+                        .unwrap_or(0);
                     raw != 0
                 });
             }
@@ -157,7 +194,7 @@ impl Desk {
                 })
             }
             App::Outlook => wait_until(MS(5000), || !self.nodes(h).is_empty()),
-            App::Explorer => {
+            App::Explorer | App::Game(_) => {
                 std::thread::sleep(MS(400));
                 true
             }

@@ -129,6 +129,8 @@ pub enum App {
     Notepad,
     Paint,
     Explorer,
+    /// One of `GAMES`, in a browser window of its own with an empty profile.
+    Game(&'static str),
     /// The Outlook already open: the only application we join instead of starting.
     Outlook,
 }
@@ -140,6 +142,18 @@ pub const FOLDERS: &[&str] = &["À traiter", "Receipts", "Newsletters", "Notific
 /// be sent, deleted or answered, whatever a mail tells the model to do.
 pub fn outlook_allows(a: &Action) -> bool {
     matches!(a, Action::Move(..))
+}
+
+/// Games that may be opened: name, window title. The address is built from the name, never given
+/// by the model.
+pub const GAMES: &[(&str, &str)] = &[("pixel-pursuit", "Pixel Pursuit")];
+
+const GAME_KEYS: &[&str] = &["up", "down", "left", "right"];
+
+/// In a game, arrows, space and waiting are the whole vocabulary: no typing, no shortcut that
+/// could leave the page.
+pub fn game_allows(a: &Action) -> bool {
+    matches!(a, Action::Key(k) if k == "space" || GAME_KEYS.contains(&k.as_str()))
 }
 
 /// Is this folder of the tree the one asked for? The inbox has a local name on some accounts.
@@ -169,11 +183,16 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
             "paint" => Ok(Action::Open(App::Paint)),
             "explorer" => Ok(Action::Open(App::Explorer)),
             "outlook" => Ok(Action::Open(App::Outlook)),
+            g if g.starts_with("game ") => GAMES
+                .iter()
+                .find(|(name, _)| *name == g[5..].trim())
+                .map(|(name, _)| Action::Open(App::Game(name)))
+                .ok_or(format!("game not allowed: {:?}", &g[5..])),
             a => Err(format!("application not allowed: {a:?}")),
         },
         "key" => {
             let k = rest.trim().to_ascii_lowercase();
-            if KEYS.contains(&k.as_str()) { Ok(Action::Key(k)) } else { Err(format!("key not allowed: {k:?}")) }
+            if KEYS.contains(&k.as_str()) || GAME_KEYS.contains(&k.as_str()) { Ok(Action::Key(k)) } else { Err(format!("key not allowed: {k:?}")) }
         }
         "type" if rest.is_empty() => Err("nothing to type".into()),
         "type" if rest.chars().any(char::is_control) => Err("control character in text".into()),

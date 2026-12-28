@@ -236,3 +236,17 @@ fn parses_focus_value_and_look_gestures() {
     assert!(!outlook_allows(&Action::LookDirty));
     assert!(!outlook_allows(&Action::LookRegion(0, 0, 50, 50)));
 }
+
+#[test]
+fn only_listed_games_open_and_only_arrows_play() {
+    assert_eq!(parse_line("open game pixel-pursuit"), Ok(Action::Open(App::Game("pixel-pursuit"))));
+    for bad in ["open game autre-chose", "open game https://example.com", "open game ../x", "open game "] {
+        assert!(parse_line(bad).is_err(), "{bad}");
+    }
+    for ok in ["key up", "key down", "key left", "key right"] {
+        assert!(game_allows(&parse_line(ok).unwrap()), "{ok}");
+    }
+    for no in ["key esc", "key ctrl+l", "key enter", "type bonjour", "press #1"] {
+        assert!(!game_allows(&parse_line(no).unwrap()), "{no}");
+    }
+}

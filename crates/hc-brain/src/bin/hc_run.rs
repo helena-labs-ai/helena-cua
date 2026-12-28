@@ -375,7 +375,7 @@ fn main() {
         }
         let stem = path.file_stem().unwrap().to_string_lossy().to_string();
         match desk.mine[0].1 {
-            App::Explorer => close_window(h),
+            App::Explorer | App::Game(_) => close_window(h),
             // Not ours: it was open before us.
             App::Outlook => {}
             App::Notepad => {

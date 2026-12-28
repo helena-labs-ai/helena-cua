@@ -235,12 +235,13 @@ pub fn grade_stroke(
 #[cfg(windows)]
 mod win_dxgi {
     use super::*;
+    use crate::dpi::{rect_contains, select_output_for_window, OutputMatch};
     use crate::see;
     use std::mem::size_of;
     use std::sync::Arc;
     use windows::core::Interface;
     use windows::Win32::Foundation::{HMODULE, HWND, RECT};
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
@@ -250,15 +251,59 @@ mod win_dxgi {
         DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
-        DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+        IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_FOUND,
+        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
     };
 
     type PollResult = Result<(FrameDiff, Option<Arc<Picture>>), (bool, String)>;
 
     fn to_rect(r: RECT) -> Rect {
         Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct DxgiOutputInfo {
+        adapter_idx: u32,
+        output_idx: u32,
+        desktop: Rect,
+    }
+
+    /// Enumerate all desktop-attached DXGI outputs across every graphics adapter.
+    fn enumerate_dxgi_outputs() -> Vec<DxgiOutputInfo> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return out;
+            };
+            let mut ai = 0u32;
+            loop {
+                let adapter = match factory.EnumAdapters1(ai) {
+                    Ok(a) => a,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(_) => break,
+                };
+                let mut oi = 0u32;
+                loop {
+                    let output = match adapter.EnumOutputs(oi) {
+                        Ok(o) => o,
+                        Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                        Err(_) => break,
+                    };
+                    if let Ok(desc) = output.GetDesc() {
+                        if desc.AttachedToDesktop.as_bool() {
+                            let desktop = to_rect(desc.DesktopCoordinates);
+                            if desktop.right > desktop.left && desktop.bottom > desktop.top {
+                                out.push(DxgiOutputInfo { adapter_idx: ai, output_idx: oi, desktop });
+                            }
+                        }
+                    }
+                    oi += 1;
+                }
+                ai += 1;
+            }
+        }
+        out
     }
 
     struct StagingTex {
@@ -269,6 +314,9 @@ mod win_dxgi {
     }
 
     struct DxgiSession {
+        adapter_idx: u32,
+        output_idx: u32,
+        desktop: Rect,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         dup: IDXGIOutputDuplication,
@@ -278,13 +326,26 @@ mod win_dxgi {
     }
 
     impl DxgiSession {
-        fn open() -> Result<Self, String> {
+        fn open_for(adapter_idx: u32, output_idx: u32) -> Result<Self, String> {
             unsafe {
+                let factory: IDXGIFactory1 =
+                    CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
+                let adapter1 = factory
+                    .EnumAdapters1(adapter_idx)
+                    .map_err(|e| format!("EnumAdapters1({adapter_idx}): {e}"))?;
+                let adapter: IDXGIAdapter =
+                    adapter1.cast().map_err(|e| format!("IDXGIAdapter: {e}"))?;
+                let output = adapter1
+                    .EnumOutputs(output_idx)
+                    .map_err(|e| format!("EnumOutputs({output_idx}): {e}"))?;
+                let desc = output.GetDesc().map_err(|e| format!("GetDesc: {e}"))?;
+                let desktop = to_rect(desc.DesktopCoordinates);
+
                 let mut device: Option<ID3D11Device> = None;
                 let mut context: Option<ID3D11DeviceContext> = None;
                 D3D11CreateDevice(
-                    None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
-                    D3D_DRIVER_TYPE_HARDWARE,
+                    Some(&adapter),
+                    D3D_DRIVER_TYPE_UNKNOWN,
                     HMODULE::default(),
                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     None,
@@ -296,21 +357,30 @@ mod win_dxgi {
                 .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
                 let device = device.ok_or_else(|| "D3D11CreateDevice returned None".to_string())?;
                 let context = context.ok_or_else(|| "D3D11CreateDevice returned no context".to_string())?;
-                let dxgi: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
-                let adapter = dxgi.GetAdapter().map_err(|e| format!("GetAdapter: {e}"))?;
-                let output = adapter.EnumOutputs(0).map_err(|e| format!("EnumOutputs(0): {e}"))?;
-                let desc = output.GetDesc().map_err(|e| format!("GetDesc: {e}"))?;
                 let out1: IDXGIOutput1 = output.cast().map_err(|e| format!("IDXGIOutput1: {e}"))?;
                 let dup = out1.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
                 Ok(Self {
+                    adapter_idx,
+                    output_idx,
+                    desktop,
                     device,
                     context,
                     dup,
-                    origin_x: desc.DesktopCoordinates.left,
-                    origin_y: desc.DesktopCoordinates.top,
+                    origin_x: desktop.left,
+                    origin_y: desktop.top,
                     staging: None,
                 })
             }
+        }
+
+        fn open_primary(outputs: &[DxgiOutputInfo]) -> Result<Self, String> {
+            let origin_pt = Rect { left: 0, top: 0, right: 1, bottom: 1 };
+            let target = outputs
+                .iter()
+                .find(|o| rect_contains(o.desktop, origin_pt))
+                .or_else(|| outputs.first())
+                .ok_or_else(|| "no attached DXGI outputs".to_string())?;
+            Self::open_for(target.adapter_idx, target.output_idx)
         }
 
         fn ensure_staging(&mut self, w: u32, h: u32, fmt: DXGI_FORMAT) -> Result<ID3D11Texture2D, String> {
@@ -452,13 +522,15 @@ mod win_dxgi {
         }
     }
 
-    /// DXGI Desktop Duplication watcher with direct GPU tile readback, automatic access-loss
-    /// recovery, and GDI fallback.
+    /// Multi-monitor DXGI Desktop Duplication watcher with direct GPU tile readback,
+    /// automatic output switching & access-loss recovery, and GDI fallback.
     pub struct DxgiEyes {
+        outputs: Vec<DxgiOutputInfo>,
         session: Option<DxgiSession>,
         cached: Option<(Rect, Arc<Picture>)>,
         pub recoveries: u32,
         pub gpu_readbacks: u32,
+        pub output_switches: u32,
     }
 
     impl Default for DxgiEyes {
@@ -468,33 +540,78 @@ mod win_dxgi {
     }
 
     impl DxgiEyes {
-        /// Open a DXGI session if possible; falls back cleanly to GDI if unavailable.
+        /// Enumerate all DXGI outputs and open the primary output if possible;
+        /// falls back cleanly to GDI if unavailable.
         pub fn new() -> Self {
-            Self { session: DxgiSession::open().ok(), cached: None, recoveries: 0, gpu_readbacks: 0 }
+            let outputs = enumerate_dxgi_outputs();
+            let session = DxgiSession::open_primary(&outputs).ok();
+            Self {
+                outputs,
+                session,
+                cached: None,
+                recoveries: 0,
+                gpu_readbacks: 0,
+                output_switches: 0,
+            }
         }
 
         pub fn has_dxgi(&self) -> bool {
             self.session.is_some()
         }
 
-        /// Poll DXGI dirty and move rectangles for `window` (in desktop coordinates).
-        /// Returns `Ok(FrameDiff)` on DXGI success or timeout; `Err` if DXGI is unavailable
-        /// (after attempting one automatic recovery on access loss).
-        pub fn poll_window(&mut self, window: Rect, timeout_ms: u32) -> Result<FrameDiff, String> {
-            if self.session.is_none() {
-                if let Ok(s) = DxgiSession::open() {
-                    self.session = Some(s);
-                } else {
-                    return Err("DXGI unavailable".into());
+        /// Number of desktop-attached DXGI outputs discovered across all adapters.
+        pub fn output_count(&self) -> usize {
+            self.outputs.len()
+        }
+
+        /// Ensure `self.session` duplicates the output fully containing `window`.
+        /// Returns `Ok(true)` when DXGI can cover `window` on a single output, `Ok(false)` when
+        /// the window spans multiple monitors or lies outside all outputs (caller falls back to GDI).
+        fn ensure_session_for(&mut self, window: Rect) -> Result<bool, String> {
+            let rects: Vec<Rect> = self.outputs.iter().map(|o| o.desktop).collect();
+            let mut matched = select_output_for_window(&rects, window);
+            if matches!(matched, OutputMatch::None) {
+                self.outputs = enumerate_dxgi_outputs();
+                let refreshed: Vec<Rect> = self.outputs.iter().map(|o| o.desktop).collect();
+                matched = select_output_for_window(&refreshed, window);
+            }
+            let target = match matched {
+                OutputMatch::SingleFull(idx) => self.outputs[idx],
+                OutputMatch::MultiSpan(_) | OutputMatch::None => return Ok(false),
+            };
+            if let Some(s) = &self.session {
+                if s.adapter_idx == target.adapter_idx
+                    && s.output_idx == target.output_idx
+                    && rect_contains(s.desktop, window)
+                {
+                    return Ok(true);
                 }
+            }
+            let had_session = self.session.is_some();
+            // Drop old duplication before opening another on the same or different output.
+            self.session = None;
+            let new_sess = DxgiSession::open_for(target.adapter_idx, target.output_idx)?;
+            self.session = Some(new_sess);
+            if had_session {
+                self.output_switches += 1;
+            }
+            Ok(true)
+        }
+
+        /// Poll DXGI dirty and move rectangles for `window` (in virtual-desktop coordinates).
+        /// Returns `Ok(FrameDiff)` on DXGI success or timeout; `Err` if DXGI is unavailable
+        /// or the window spans multiple monitors (after attempting one automatic recovery on access loss).
+        pub fn poll_window(&mut self, window: Rect, timeout_ms: u32) -> Result<FrameDiff, String> {
+            if !self.ensure_session_for(window)? {
+                return Err("window spans multiple monitors or lies outside DXGI outputs".into());
             }
             match self.poll_once(window, timeout_ms, false, None) {
                 Ok((diff, _)) => Ok(diff),
                 Err((lost, msg)) if lost => {
                     self.session = None;
                     self.recoveries += 1;
-                    if let Ok(s) = DxgiSession::open() {
-                        self.session = Some(s);
+                    self.outputs = enumerate_dxgi_outputs();
+                    if self.ensure_session_for(window).unwrap_or(false) {
                         let mut tiles = TileSet::new(window);
                         tiles.add_dirty(window);
                         Ok(FrameDiff {
@@ -605,10 +722,11 @@ mod win_dxgi {
             }
         }
 
-        /// Capture `r` of window `h`, using direct GPU staging readback of ONLY the dirty
-        /// `hc-tiles` regions whenever DXGI has a frame available, skipping readback altogether
-        /// when DXGI reports zero changed tiles and the cache matches, and falling back cleanly
-        /// to GDI `BitBlt` on access loss or unsupported layouts.
+        /// Capture `r` of window `h`, picking the DXGI output covering `r` (including negative
+        /// virtual-desktop coordinates on secondary monitors), using direct GPU staging readback
+        /// of ONLY the dirty `hc-tiles` regions whenever DXGI has a frame available, skipping
+        /// readback when zero tiles changed and the cache matches, and falling back cleanly to
+        /// GDI `BitBlt` when the window spans multiple monitors, on access loss, or on unsupported layouts.
         pub fn capture_if_changed(
             &mut self,
             h: HWND,
@@ -616,26 +734,21 @@ mod win_dxgi {
             force: bool,
         ) -> Result<(FrameDiff, Arc<Picture>), String> {
             let win = to_rect(r);
-            if self.session.is_none() {
-                if let Ok(s) = DxgiSession::open() {
-                    self.session = Some(s);
-                }
-            }
+            let can_dxgi = self.ensure_session_for(win).unwrap_or(false);
 
             let base_for_gpu = match &self.cached {
                 Some((cached_rect, cached_pic)) if *cached_rect == win => Some(Arc::clone(cached_pic)),
                 _ => None,
             };
 
-            let dxgi_res = if self.session.is_some() {
+            let dxgi_res = if can_dxgi && self.session.is_some() {
                 match self.poll_once(win, 0, true, base_for_gpu) {
                     Ok(v) => Some(v),
                     Err((lost, _)) if lost => {
                         self.session = None;
                         self.recoveries += 1;
-                        if let Ok(s) = DxgiSession::open() {
-                            self.session = Some(s);
-                        }
+                        self.outputs = enumerate_dxgi_outputs();
+                        let _ = self.ensure_session_for(win);
                         None
                     }
                     Err(_) => None,
@@ -671,7 +784,7 @@ mod win_dxgi {
                 }
             }
 
-            // GDI fallback (no new DXGI frame on forced capture, DXGI unavailable, or secondary output).
+            // GDI fallback (no new DXGI frame on forced capture, DXGI unavailable, or multi-monitor span).
             let pic = Arc::new(see::capture(h, r)?);
             let diff = match &self.cached {
                 Some((prev_rect, prev_pic)) if *prev_rect == win => {
@@ -821,4 +934,15 @@ mod tests {
         let p_out = 0;
         assert_eq!(&dst.bgra[p_out..p_out + 4], &[255, 255, 255, 255]);
     }
+
+    #[test]
+    fn region_to_desktop_box_handles_negative_secondary_monitor_origin() {
+        // Secondary monitor positioned at (-1920, -200)..(0, 880).
+        let win = Rect { left: -1600, top: -120, right: -1000, bottom: 280 };
+        let reg = Rect { left: 64, top: 32, right: 192, bottom: 160 };
+        let b = region_to_desktop_box(win, reg, (-1920, -200), 1920, 1080).unwrap();
+        // (-1600 + 64) - (-1920) = 384; (-120 + 32) - (-200) = 112
+        assert_eq!(b, CopyBox { left: 384, top: 112, right: 512, bottom: 240 });
+    }
 }
+

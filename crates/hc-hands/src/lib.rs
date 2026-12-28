@@ -6,6 +6,7 @@
 
 pub use hc_uia::TypeCheck;
 
+pub mod dpi;
 pub mod eyes;
 
 #[cfg(windows)]
@@ -183,3 +184,4 @@ mod tests {
         assert_eq!(parse_chord("f13"), None);
     }
 }
+

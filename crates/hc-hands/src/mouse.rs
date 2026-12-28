@@ -9,15 +9,12 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GENERIC_READ, HWND, POINT};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Work in real pixels whatever the display scaling. Call once, first.
+/// Work in real pixels whatever the display scaling (Per-Monitor V2 with fallback). Call once, first.
 pub fn real_pixels() {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+    let _ = crate::dpi::enable_per_monitor_v2();
 }
 
 pub fn cursor() -> (i32, i32) {
@@ -39,17 +36,8 @@ fn send(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32) {
 }
 
 pub fn move_to(x: i32, y: i32) {
-    let (vx, vy, vw, vh) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN) as i64,
-            GetSystemMetrics(SM_YVIRTUALSCREEN) as i64,
-            GetSystemMetrics(SM_CXVIRTUALSCREEN) as i64,
-            GetSystemMetrics(SM_CYVIRTUALSCREEN) as i64,
-        )
-    };
-    let nx = ((x as i64 - vx) * 65536 + 32768) / vw;
-    let ny = ((y as i64 - vy) * 65536 + 32768) / vh;
-    send(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx as i32, ny as i32);
+    let (nx, ny) = crate::dpi::virtual_screen().normalize_mouse(x, y);
+    send(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny);
 }
 
 /// Our window is in front and nothing covers it at this point.
@@ -119,3 +107,4 @@ pub fn load_picture(path: &std::path::Path) -> windows::core::Result<Picture> {
         Ok(Picture { w: w as usize, h: h as usize, bgra })
     }
 }
+

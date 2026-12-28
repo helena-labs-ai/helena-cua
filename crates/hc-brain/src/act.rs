@@ -174,7 +174,9 @@ impl Desk {
                             .then(|| hc_hands::see::capture(h, wr).ok())
                             .flatten()
                             .and_then(|p| crate::pic::png(p.w, p.h, &p.bgra).ok());
-                        frame_png.and_then(|png| judge(focus.as_ref(), &png))
+                        let win_title = title(h);
+                        let ctx = crate::judge::EnterContext { focus: focus.as_ref(), place, window_title: &win_title };
+                        judge(&ctx, frame_png.as_deref())
                     } else {
                         None
                     }

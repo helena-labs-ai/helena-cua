@@ -73,7 +73,13 @@ fn main() {
     let system = if blind { SYSTEM.to_string() } else { format!("{SYSTEM}{LOOK}") };
     let mut look: Option<Vec<u8>> = None;
     let mut looks = 0;
-    let mut brain = Driver::start(&opt("--model").unwrap_or("sonnet".into()), &system, flag("--think")).unwrap_or_else(|e| {
+    let model = opt("--model").unwrap_or_else(|| "sonnet".into());
+    if !blind {
+        let judge_model = opt("--judge-model").unwrap_or_else(|| model.clone());
+        let judge = hc_brain::judge::VisualJudge::new(judge_model, quiet);
+        desk.enter_judge = Some(Box::new(move |ctx, png| Some(judge.evaluate(ctx, png))));
+    }
+    let mut brain = Driver::start(&model, &system, flag("--think")).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });

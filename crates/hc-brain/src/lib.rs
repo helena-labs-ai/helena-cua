@@ -11,6 +11,7 @@ mod act;
 mod mail;
 pub mod claude;
 pub mod deepseek;
+pub mod judge;
 pub mod pic;
 #[cfg(windows)]
 pub mod desk;

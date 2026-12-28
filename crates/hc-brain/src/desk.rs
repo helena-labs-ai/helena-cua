@@ -73,7 +73,7 @@ pub(crate) struct Node {
     pub rect: RECT,
 }
 
-pub type EnterJudge = Box<dyn Fn(Option<&hc_uia::Element>, &[u8]) -> Option<crate::RiskAssessment>>;
+pub type EnterJudge = Box<dyn Fn(&crate::judge::EnterContext<'_>, Option<&[u8]>) -> Option<crate::RiskAssessment>>;
 
 pub struct Desk {
     pub uia: Uia,

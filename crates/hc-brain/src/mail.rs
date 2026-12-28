@@ -92,7 +92,7 @@ impl Desk {
         }
         let button = || {
             self.all(&root, UIA_ButtonControlTypeId).into_iter().find(|b| unsafe {
-                b.CurrentAutomationId().is_ok_and(|s| s.to_string() == MOVE_BUTTON) && b.CurrentIsEnabled().is_ok_and(|e| e.as_bool())
+                b.CurrentAutomationId().is_ok_and(|s| s == MOVE_BUTTON) && b.CurrentIsEnabled().is_ok_and(|e| e.as_bool())
             })
         };
         let mut found = None;

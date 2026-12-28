@@ -146,6 +146,7 @@ mod win_dxgi {
     use super::*;
     use crate::see;
     use std::mem::size_of;
+    use std::sync::Arc;
     use windows::core::Interface;
     use windows::Win32::Foundation::{HMODULE, HWND, RECT};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -205,7 +206,7 @@ mod win_dxgi {
     /// DXGI Desktop Duplication watcher with automatic access-loss recovery and GDI fallback.
     pub struct DxgiEyes {
         session: Option<DxgiSession>,
-        cached: Option<(Rect, Picture)>,
+        cached: Option<(Rect, Arc<Picture>)>,
         pub recoveries: u32,
     }
 
@@ -340,17 +341,17 @@ mod win_dxgi {
             h: HWND,
             r: RECT,
             force: bool,
-        ) -> Result<(FrameDiff, Picture), String> {
+        ) -> Result<(FrameDiff, Arc<Picture>), String> {
             let win = to_rect(r);
             let dxgi_diff = self.poll_window(win, 0).ok();
             if !force {
                 if let (Some(diff), Some((cached_rect, cached_pic))) = (&dxgi_diff, &self.cached) {
                     if *cached_rect == win && diff.is_unchanged() {
-                        return Ok((diff.clone(), cached_pic.clone()));
+                        return Ok((diff.clone(), Arc::clone(cached_pic)));
                     }
                 }
             }
-            let pic = see::capture(h, r)?;
+            let pic = Arc::new(see::capture(h, r)?);
             let diff = match dxgi_diff {
                 Some(d) if !d.is_unchanged() => d,
                 _ => match &self.cached {
@@ -379,7 +380,7 @@ mod win_dxgi {
                     }
                 },
             };
-            self.cached = Some((win, pic.clone()));
+            self.cached = Some((win, Arc::clone(&pic)));
             Ok((diff, pic))
         }
     }

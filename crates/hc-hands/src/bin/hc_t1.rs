@@ -211,7 +211,7 @@ fn main() {
         }
         chord(&parse_chord("ctrl+s").unwrap());
         let name_field = || uia.focused().is_some_and(|e| e.role.is_text_input() && e.automation_id == "1001");
-        if !wait_until(Duration::from_secs(6), || name_field()) {
+        if !wait_until(Duration::from_secs(6), &name_field) {
             step("save_dialog", &Outcome::SuspectedNoop(format!("no file-name field (front: {})", title(foreground()))), t);
             return false;
         }

@@ -149,6 +149,7 @@ impl Desk {
         if !ready {
             return Outcome::Refused("the new window is not empty or not ready".into());
         }
+        self.cached_canvas = None;
         self.mine.push((raw, app));
         Outcome::Confirmed(format!("new window {:?}", title(h)))
     }
@@ -255,7 +256,7 @@ impl Desk {
             (0..all.Length().ok()?)
                 .filter_map(|i| all.GetElement(i).ok())
                 .filter(|e| e.CurrentControlType().is_ok_and(|c| c == UIA_EditControlTypeId))
-                .find(|e| e.CurrentAutomationId().is_ok_and(|s| s.to_string() == "1001"))
+                .find(|e| e.CurrentAutomationId().is_ok_and(|s| s == "1001"))
                 .and_then(|e| describe(&e).value)
         }
     }
@@ -417,6 +418,7 @@ impl Desk {
             }
         }
         let old: Vec<String> = nodes.iter().map(|x| x.line.clone()).collect();
+        self.cached_canvas = None;
         if !activate(&node.el) {
             return Outcome::SuspectedNoop(format!("{}: cannot be activated", node.line));
         }
@@ -438,11 +440,10 @@ impl Desk {
         if app != App::Paint || class(h) != "MSPaintApp" {
             return Outcome::Refused("the mouse is only for the Paint canvas".into());
         }
-        let Some(node) = self.nodes(h).into_iter().find(|n| n.key == "canvas") else {
+        let Some((r, canvas_line)) = self.canvas_cached(h) else {
             return Outcome::Refused("canvas not found".into());
         };
-        let r = node.rect;
-        if pts.len() > 1 && is_fill_tool(&node.line) {
+        if pts.len() > 1 && is_fill_tool(&canvas_line) {
             return Outcome::Refused("the fill tool is active, it cannot draw a line: press the pencil or a brush first".into());
         }
         let (w, hh) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);

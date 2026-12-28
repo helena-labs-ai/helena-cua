@@ -103,6 +103,8 @@ pub struct Desk {
     pub enter_judge: Option<EnterJudge>,
     /// Cached Paint canvas `(hwnd, window_rect, canvas_rect, canvas_line)` to skip UIA walks between strokes.
     pub(crate) cached_canvas: Option<(isize, RECT, RECT, String)>,
+    /// MCP sessions: never adopt a window that was already open before this session (Notepad reuse, Outlook).
+    pub isolate_session: bool,
 }
 
 fn role_word(ct: i32) -> Option<&'static str> {
@@ -129,7 +131,7 @@ impl Desk {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Desk {
         let uia = Uia::new().expect("UI Automation");
-        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new(), eyes: hc_hands::eyes::DxgiEyes::new(), last_diff: None, enter_judge: None, cached_canvas: None }
+        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new(), eyes: hc_hands::eyes::DxgiEyes::new(), last_diff: None, enter_judge: None, cached_canvas: None, isolate_session: false }
     }
 
     /// The front window, if it is ours or a dialog of ours.
@@ -323,3 +325,119 @@ impl Desk {
     }
 }
 
+/// Whether `open` may take over a window that already exists on the desktop.
+/// Normal runs (`hc_run`, benches) may reuse the user's Notepad or join an open Outlook.
+/// An isolated MCP session may only do so when that window is already one of its own.
+pub fn may_adopt_existing(isolate_session: bool, already_ours: bool) -> bool {
+    !isolate_session || already_ours
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::may_adopt_existing;
+
+    #[test]
+    fn isolated_session_never_adopts_a_foreign_existing_window() {
+        // MCP session, pre-existing Notepad/Outlook that this session did not open: refused.
+        assert!(!may_adopt_existing(true, false));
+        // MCP session, window already opened by this session: reuse allowed.
+        assert!(may_adopt_existing(true, true));
+        // Normal hc_run / bench runs keep their existing reuse behaviour.
+        assert!(may_adopt_existing(false, false));
+        assert!(may_adopt_existing(false, true));
+    }
+}
+
+/// Why an isolated MCP session refuses a Notepad that is not one clean, empty, untitled tab.
+pub const NOTEPAD_NOT_CLEAN: &str =
+    "refused: Notepad restored previous tabs or content, not a clean empty window";
+
+/// Pure check on a Notepad UI Automation snapshot: `tab_count` TabItem nodes, and the value of
+/// each Document/Edit editor (`None` when the text could not be read).
+/// Language independent: tab and window titles ("Sans titre", "Untitled") are never inspected.
+pub fn notepad_is_single_empty_tab(tab_count: usize, editor_values: &[Option<String>]) -> Result<(), String> {
+    if tab_count > 1 {
+        return Err(NOTEPAD_NOT_CLEAN.into());
+    }
+    // Fail closed: without a readable editor we cannot prove the window is empty.
+    if editor_values.is_empty() {
+        return Err(NOTEPAD_NOT_CLEAN.into());
+    }
+    for v in editor_values {
+        match v {
+            Some(text) if text.trim().is_empty() => {}
+            _ => return Err(NOTEPAD_NOT_CLEAN.into()),
+        }
+    }
+    Ok(())
+}
+
+impl Desk {
+    /// Tab count and editor contents of a Notepad window, read straight from UI Automation
+    /// (the filtered `nodes` list drops TabItem controls, so it cannot count tabs).
+    pub(crate) fn notepad_snapshot(&self, h: HWND) -> (usize, Vec<Option<String>>) {
+        let mut tabs = 0;
+        let mut editors = Vec::new();
+        let read = || -> windows::core::Result<IUIAutomationElementArray> {
+            unsafe {
+                let cond = self.uia.auto.CreateTrueCondition()?;
+                self.uia.auto.ElementFromHandle(h)?.FindAll(TreeScope_Descendants, &cond)
+            }
+        };
+        let Ok(all) = read() else { return (tabs, editors) };
+        for i in 0..unsafe { all.Length() }.unwrap_or(0) {
+            let Ok(el) = (unsafe { all.GetElement(i) }) else { continue };
+            let e = hc_uia::win::describe(&el);
+            match e.role {
+                hc_uia::Role::TabItem => tabs += 1,
+                hc_uia::Role::Document | hc_uia::Role::Edit => editors.push(e.value),
+                _ => {}
+            }
+        }
+        (tabs, editors)
+    }
+}
+
+#[cfg(test)]
+mod notepad_clean_tests {
+    use super::{notepad_is_single_empty_tab, NOTEPAD_NOT_CLEAN};
+
+    fn v(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    #[test]
+    fn single_empty_tab_is_accepted_in_french_and_english() {
+        // Windows 11 tabbed Notepad, one untitled tab, empty editor.
+        assert_eq!(notepad_is_single_empty_tab(1, &[v("")]), Ok(()));
+        // Same on an English Windows: nothing depends on the tab title.
+        assert_eq!(notepad_is_single_empty_tab(1, &[v("\r\n")]), Ok(()));
+        assert_eq!(notepad_is_single_empty_tab(1, &[v("   ")]), Ok(()));
+    }
+
+    #[test]
+    fn classic_notepad_without_tabs_is_accepted_when_empty() {
+        assert_eq!(notepad_is_single_empty_tab(0, &[v("")]), Ok(()));
+    }
+
+    #[test]
+    fn restored_tabs_are_refused_even_if_the_active_tab_is_empty() {
+        assert_eq!(notepad_is_single_empty_tab(2, &[v("")]), Err(NOTEPAD_NOT_CLEAN.into()));
+        assert_eq!(notepad_is_single_empty_tab(3, &[v("")]), Err(NOTEPAD_NOT_CLEAN.into()));
+    }
+
+    #[test]
+    fn single_tab_with_text_is_refused() {
+        assert_eq!(notepad_is_single_empty_tab(1, &[v("helena-cua bench ok")]), Err(NOTEPAD_NOT_CLEAN.into()));
+        assert_eq!(notepad_is_single_empty_tab(0, &[v("notes")]), Err(NOTEPAD_NOT_CLEAN.into()));
+        // One empty editor plus one filled editor: refused.
+        assert_eq!(notepad_is_single_empty_tab(1, &[v(""), v("x")]), Err(NOTEPAD_NOT_CLEAN.into()));
+    }
+
+    #[test]
+    fn missing_or_unreadable_editor_fails_closed() {
+        assert_eq!(notepad_is_single_empty_tab(1, &[]), Err(NOTEPAD_NOT_CLEAN.into()));
+        assert_eq!(notepad_is_single_empty_tab(0, &[]), Err(NOTEPAD_NOT_CLEAN.into()));
+        assert_eq!(notepad_is_single_empty_tab(1, &[None]), Err(NOTEPAD_NOT_CLEAN.into()));
+    }
+}

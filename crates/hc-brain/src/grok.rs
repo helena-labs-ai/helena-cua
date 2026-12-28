@@ -5,10 +5,11 @@
 
 use crate::claude::Reply;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Resolve the `grok` CLI executable cleanly on Windows even before a shell refreshes PATH.
@@ -125,6 +126,8 @@ pub fn build_args(
         "low".into(),
         "--system-prompt-override".into(),
         system.into(),
+        "--rules".into(),
+        "Do NOT call any built-in tools (Read, Shell, Grep, etc.) and do NOT read any SKILL.md files. Reply ONLY with plain helena-cua action lines.".into(),
         "--output-format".into(),
         "stream-json".into(),
         "--include-partial-messages".into(),
@@ -228,6 +231,7 @@ pub struct Brain {
     session_id: Option<String>,
     child: Option<Child>,
     lines: Option<Receiver<(Instant, String)>>,
+    stderr_buf: Arc<Mutex<String>>,
     asked: Instant,
     now: Stream,
     /// The model that really answered.
@@ -244,6 +248,7 @@ impl Brain {
             session_id: None,
             child: None,
             lines: None,
+            stderr_buf: Arc::new(Mutex::new(String::new())),
             asked: Instant::now(),
             now: Stream::default(),
             model: String::new(),
@@ -271,23 +276,43 @@ impl Brain {
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("grok spawn ({}): {e}", self.exe))?;
         let out = BufReader::new(child.stdout.take().expect("piped"));
+        let mut err = child.stderr.take().expect("piped");
+        let err_buf = Arc::new(Mutex::new(String::new()));
+        let err_clone = Arc::clone(&err_buf);
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s);
+            if let Ok(mut g) = err_clone.lock() {
+                *g = s;
+            }
+        });
         let (tx, lines) = channel();
         std::thread::spawn(move || {
             let _ = out.lines().map_while(Result::ok).try_for_each(|l| tx.send((Instant::now(), l)));
         });
         self.child = Some(child);
         self.lines = Some(lines);
+        self.stderr_buf = err_buf;
         Ok(())
     }
 
     fn pump(&mut self) -> Result<(), String> {
         let rx = self.lines.as_ref().ok_or("grok: no active turn")?;
         let left = Duration::from_secs(120).saturating_sub(self.asked.elapsed());
-        let (at, line) = rx.recv_timeout(left).map_err(|e| format!("no answer from grok: {e}"))?;
+        let (at, line) = match rx.recv_timeout(left) {
+            Ok(v) => v,
+            Err(e) => {
+                let detail = self.stderr_buf.lock().ok().map(|s| s.trim().to_string()).unwrap_or_default();
+                if detail.is_empty() {
+                    return Err(format!("no answer from grok: {e}"));
+                }
+                return Err(format!("no answer from grok: {e} ({detail})"));
+            }
+        };
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             return Ok(());
         };
@@ -390,6 +415,7 @@ mod tests {
         assert!(a.contains(&"--no-plan".to_string()));
         assert!(a.contains(&"--disable-web-search".to_string()));
         assert!(a.windows(2).any(|w| w == ["--max-turns", "1"]));
+        assert!(a.contains(&"--rules".to_string()));
         assert!(a.windows(2).any(|w| w == ["-m", "grok-4.7"]));
         assert!(a.windows(2).any(|w| w == ["-r", "sid-9"]));
         assert!(a.windows(2).any(|w| w == ["-p", "hello"]));

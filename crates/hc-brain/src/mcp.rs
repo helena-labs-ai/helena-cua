@@ -91,7 +91,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "helena_snapshot",
-            "description": "Return the filtered UI Automation tree with stable #id handles for a target window (identified by hwnd or title substring).",
+            "description": "Return the filtered UI Automation tree with stable #id handles for a target window (identified by hwnd or title substring). Only windows opened by this session (via helena_act 'open') or their dialogs are allowed; any other window is refused.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -109,7 +109,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "helena_look",
-            "description": "Capture a target window as a PNG image (full window, dirty 32px tile bounding box, or explicit x/y/w/h crop) using DXGI GPU readback with GDI fallback.",
+            "description": "Capture a target window as a PNG image (full window, dirty 32px tile bounding box, or explicit x/y/w/h crop) using DXGI GPU readback with GDI fallback. Only windows opened by this session (via helena_act 'open') or their dialogs are allowed; any other window is refused.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -392,6 +392,10 @@ mod win_backend {
         json!({ "left": r.left, "top": r.top, "right": r.right, "bottom": r.bottom })
     }
 
+    /// Refusal shared by `helena_snapshot`, `helena_look` and `helena_act`.
+    const NOT_OURS: &str =
+        "refused: this window was not opened by this session; use the open action first";
+
     /// Live Windows MCP backend wrapping `Desk`.
     pub struct LiveBackend {
         desk: Desk,
@@ -471,6 +475,9 @@ mod win_backend {
                 }
                 "helena_snapshot" => {
                     let h = resolve_target(args)?;
+                    if !self.is_ours(h) {
+                        return Ok(ToolResult::error_text(NOT_OURS));
+                    }
                     let mut r = RECT::default();
                     let _ = unsafe { GetWindowRect(h, &mut r) };
                     let dpi = dpi_for_window(h);
@@ -493,6 +500,9 @@ elements:
                 }
                 "helena_look" => {
                     let h = resolve_target(args)?;
+                    if !self.is_ours(h) {
+                        return Ok(ToolResult::error_text(NOT_OURS));
+                    }
                     let mode = match args.get("mode") {
                         None | Some(Value::Null) => "full",
                         Some(v) => v
@@ -600,9 +610,7 @@ elements:
                     if args.get("hwnd").is_some() || args.get("title").is_some() {
                         let h = resolve_target(args)?;
                         if !self.is_ours(h) {
-                            return Ok(ToolResult::error_text(
-                                "refused: this window was not opened by this session; use the open action first",
-                            ));
+                            return Ok(ToolResult::error_text(NOT_OURS));
                         }
                         let _ = bring_front(h);
                     }
@@ -781,5 +789,43 @@ mod tests {
         let raw = handle_line("{not json", &mut b).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["error"]["code"], ERR_PARSE);
+    }
+
+    /// Snapshot, look and act must all refuse a real window this session did not open,
+    /// without reading, capturing or bringing it to the front.
+    #[cfg(windows)]
+    #[test]
+    fn session_guard_refuses_foreign_windows_on_snapshot_look_and_act() {
+        use super::LiveBackend;
+        use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+
+        let mut b = LiveBackend::new();
+        // The desktop window always exists and is never opened by an MCP session.
+        let foreign = unsafe { GetDesktopWindow() }.0 as isize;
+        assert_ne!(foreign, 0);
+
+        let refused = |r: &ToolResult| {
+            r.is_error
+                && r.content.len() == 1
+                && r.content[0]["type"] == "text"
+                && r.content[0]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("refused: this window was not opened by this session"))
+        };
+
+        let snap = b.call("helena_snapshot", &json!({ "hwnd": foreign })).unwrap();
+        assert!(refused(&snap), "helena_snapshot must refuse a foreign window: {snap:?}");
+
+        let look = b.call("helena_look", &json!({ "hwnd": foreign })).unwrap();
+        assert!(refused(&look), "helena_look must refuse a foreign window: {look:?}");
+        assert!(
+            look.content.iter().all(|c| c["type"] != "image"),
+            "helena_look must not return any image of a foreign window"
+        );
+
+        let act = b
+            .call("helena_act", &json!({ "hwnd": foreign, "actions": "key a" }))
+            .unwrap();
+        assert!(refused(&act), "helena_act must refuse a foreign window: {act:?}");
     }
 }

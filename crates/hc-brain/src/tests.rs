@@ -210,3 +210,29 @@ fn risk_assessment_json_parsing() {
     assert!(RiskAssessment::parse_json(r#"{"reason": "missing risk"}"#, true).is_err());
     assert!(RiskAssessment::parse_json("not json", true).is_err());
 }
+
+#[test]
+fn parses_focus_value_and_look_gestures() {
+    assert_eq!(parse_line("focus #12").unwrap(), Action::Focus(12));
+    assert_eq!(parse_line("focus 3").unwrap(), Action::Focus(3));
+    assert!(parse_line("focus nope").is_err());
+
+    assert_eq!(parse_line("value #2 hello world").unwrap(), Action::Value(2, "hello world".into()));
+    assert!(parse_line("value #2").is_err());
+    assert!(parse_line("value #2 ").is_err());
+    assert!(parse_line("value #2 a\nb").is_err());
+
+    assert_eq!(parse_line("look").unwrap(), Action::Look);
+    assert_eq!(parse_line("look dirty").unwrap(), Action::LookDirty);
+    assert_eq!(parse_line("look 100 50 300 200").unwrap(), Action::LookRegion(100, 50, 300, 200));
+    assert!(parse_line("look -1 0 100 100").is_err());
+    assert!(parse_line("look 0 0 0 100").is_err());
+    assert!(parse_line("look 10 20").is_err());
+
+    // Outlook guard still blocks focus, value, and look.
+    assert!(!outlook_allows(&Action::Focus(1)));
+    assert!(!outlook_allows(&Action::Value(1, "x".into())));
+    assert!(!outlook_allows(&Action::Look));
+    assert!(!outlook_allows(&Action::LookDirty));
+    assert!(!outlook_allows(&Action::LookRegion(0, 0, 50, 50)));
+}

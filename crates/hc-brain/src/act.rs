@@ -47,6 +47,8 @@ impl Desk {
             }
             Action::Type(t) => self.type_in(h, t, replace),
             Action::Press(n) => self.press(h, *n),
+            Action::Focus(n) => self.focus_node(h, *n),
+            Action::Value(n, t) => self.set_value_node(h, *n, t),
             Action::Move(n, to) if app == App::Outlook => self.move_mail(h, *n, to),
             Action::Move(..) => Outcome::Refused("move is only for Outlook".into()),
             Action::Stroke(p) => self.stroke(h, app, p),
@@ -434,6 +436,66 @@ impl Desk {
         } else {
             Outcome::Unverifiable(format!("{}: no visible change, maybe already active", node.line))
         }
+    }
+
+    fn focus_node(&mut self, h: HWND, id: usize) -> Outcome {
+        let Some(key) = id.checked_sub(1).and_then(|i| self.keys.get(i)).cloned() else {
+            return Outcome::Refused(format!("unknown element #{id}"));
+        };
+        let Some(node) = self.nodes(h).into_iter().find(|n| n.key == key) else {
+            return Outcome::Refused(format!("#{id} is no longer on screen"));
+        };
+        let el = describe(&node.el);
+        if el.is_password {
+            return Outcome::Refused("password field".into());
+        }
+        let ok = unsafe { node.el.SetFocus().is_ok() };
+        if !ok {
+            return Outcome::SuspectedNoop(format!("{}: cannot be focused", node.line));
+        }
+        let matched = wait_until(MS(600), || {
+            self.uia.focused().is_some_and(|f| f.role == el.role && f.name == el.name && f.automation_id == el.automation_id)
+        });
+        if matched {
+            Outcome::Confirmed(format!("focused {}", node.line))
+        } else {
+            Outcome::SuspectedNoop(format!("{}: focus did not move there", node.line))
+        }
+    }
+
+    fn set_value_node(&mut self, h: HWND, id: usize, text: &str) -> Outcome {
+        let Some(key) = id.checked_sub(1).and_then(|i| self.keys.get(i)).cloned() else {
+            return Outcome::Refused(format!("unknown element #{id}"));
+        };
+        let Some(node) = self.nodes(h).into_iter().find(|n| n.key == key) else {
+            return Outcome::Refused(format!("#{id} is no longer on screen"));
+        };
+        let el = describe(&node.el);
+        if !el.role.is_text_input() || el.read_only || el.is_password {
+            return Outcome::Refused(format!("{}: not a writable text field", node.line));
+        }
+        // Windows file dialogs (#32770) frequently ignore UIA ValuePattern::SetValue; type with keyboard directly.
+        let in_file_dialog = class(h) == "#32770" || el.automation_id == "1001";
+        if !in_file_dialog {
+            let uia_ok = unsafe {
+                node.el
+                    .GetCurrentPattern(UIA_ValuePatternId)
+                    .and_then(|p| p.cast::<IUIAutomationValuePattern>())
+                    .is_ok_and(|vp| vp.SetValue(&windows::core::BSTR::from(text)).is_ok())
+            };
+            if uia_ok && describe(&node.el).value.as_deref() == Some(text) {
+                return Outcome::Confirmed(format!("value set on {}: {:?}", node.line, short(text, 120)));
+            }
+        }
+        // Fallback: focus the field, select all, and type via SendInput with read-back verification.
+        let _ = unsafe { node.el.SetFocus() };
+        let _ = wait_until(MS(400), || self.writable(h));
+        if !self.writable(h) {
+            return Outcome::SuspectedNoop(format!("{}: could not focus field for keyboard fallback", node.line));
+        }
+        chord(&parse_chord("ctrl+a").expect("ctrl+a"));
+        std::thread::sleep(MS(40));
+        self.type_in(h, text, true)
     }
 
     fn stroke(&mut self, h: HWND, app: App, pts: &[(f64, f64)]) -> Outcome {

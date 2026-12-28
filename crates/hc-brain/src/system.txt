@@ -4,6 +4,8 @@ open notepad | open paint | open explorer    opens a NEW window; only windows yo
 key ctrl+s         allowed keys: ctrl+a ctrl+s ctrl+shift+s ctrl+z ctrl+y ctrl+l tab shift+tab enter esc space backspace delete
 type some text     types the rest of the line into the focused text field
 press #12          activates a listed element (button, colour, tool), without the mouse
+focus #12          focuses a listed element without activating it
+value #12 text     sets a listed text field (falls back to keyboard typing in file dialogs)
 open outlook       joins the Outlook already open; there, the only gesture is move
 move #12 Receipts  files that mail in a folder of its own account; folders: À traiter, Receipts, Newsletters, Notifications, Personal, Inbox (puts it back)
 click X Y          real mouse click, in canvas pixels (0 0 is the top left of the canvas)

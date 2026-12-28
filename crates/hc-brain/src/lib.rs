@@ -12,6 +12,7 @@ mod mail;
 pub mod claude;
 pub mod deepseek;
 pub mod grok;
+pub mod journal;
 pub mod judge;
 pub mod pic;
 #[cfg(windows)]
@@ -102,6 +103,16 @@ pub enum Action {
     Key(String),
     Type(String),
     Press(usize),
+    /// Focus a listed element by its id without activating it.
+    Focus(usize),
+    /// Set the text value of a listed input field (with keyboard fallback in file dialogs).
+    Value(usize, String),
+    /// Request a full canvas picture on demand.
+    Look,
+    /// Request a cropped picture of only the changed 32 px tile region (falls back to full).
+    LookDirty,
+    /// Request a cropped picture of `(x, y, w, h)` in canvas pixels.
+    LookRegion(i32, i32, i32, i32),
     /// File one mail, by its number, into one of `FOLDERS` of its own account.
     Move(usize, &'static str),
     /// Canvas points; one point is a click.
@@ -166,6 +177,36 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
         "type" if rest.chars().any(char::is_control) => Err("control character in text".into()),
         "type" => Ok(Action::Type(rest.to_string())),
         "press" => rest.trim().trim_start_matches('#').parse().map(Action::Press).map_err(|_| format!("bad id {rest:?}")),
+        "focus" => rest.trim().trim_start_matches('#').parse().map(Action::Focus).map_err(|_| format!("bad id {rest:?}")),
+        "value" => {
+            let (id, text) = rest.trim_start().split_once(' ').ok_or("value needs #N TEXT")?;
+            if text.is_empty() {
+                return Err("nothing to set".into());
+            }
+            if text.chars().any(char::is_control) {
+                return Err("control character in text".into());
+            }
+            let n = id.trim_start_matches('#').parse().map_err(|_| format!("bad id {id:?}"))?;
+            Ok(Action::Value(n, text.to_string()))
+        }
+        "look" => {
+            let r = rest.trim();
+            if r.is_empty() {
+                Ok(Action::Look)
+            } else if r.eq_ignore_ascii_case("dirty") {
+                Ok(Action::LookDirty)
+            } else {
+                let parts: Result<Vec<i32>, String> = r
+                    .split([' ', ','])
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.parse::<i32>().map_err(|_| format!("bad look coord: {x:?}")))
+                    .collect();
+                match parts?[..] {
+                    [x, y, w, h] if x >= 0 && y >= 0 && w > 0 && h > 0 => Ok(Action::LookRegion(x, y, w, h)),
+                    _ => Err("look needs nothing, dirty, or X Y W H (W>0, H>0)".into()),
+                }
+            }
+        }
         "move" => {
             let (n, to) = rest.trim().split_once(' ').ok_or("move needs #N FOLDER")?;
             let n = n.trim_start_matches('#').parse().map_err(|_| format!("bad id {n:?}"))?;
@@ -209,7 +250,7 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
 pub fn is_prose(line: &str) -> bool {
     let line = line.trim();
     let first = line.split(' ').next().unwrap_or("");
-    let verb = ["open", "key", "type", "press", "move", "click", "drag", "circle", "wait", "done", "fail"];
+    let verb = ["open", "key", "type", "press", "focus", "value", "look", "move", "click", "drag", "circle", "wait", "done", "fail"];
     line.split_whitespace().count() >= 5 && first.starts_with(|c: char| c.is_uppercase())
         && !verb.contains(&first.to_lowercase().as_str()) && parse_line(line).is_err()
 }

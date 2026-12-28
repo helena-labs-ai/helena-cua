@@ -72,7 +72,9 @@ fn main() {
     let blind = flag("--blind");
     let system = if blind { SYSTEM.to_string() } else { format!("{SYSTEM}{LOOK}") };
     let mut look: Option<Vec<u8>> = None;
+    let mut look_crop: Option<[i32; 4]> = None;
     let mut looks = 0;
+    let journal = opt("--log").map(hc_brain::journal::Journal::new);
     let backend = opt("--backend");
     let default_model = match backend.as_deref() {
         Some(b) if b.eq_ignore_ascii_case("grok") => "grok-4.7",
@@ -94,12 +96,17 @@ fn main() {
     let (mut calls, mut model_ms, mut fresh, mut cached, mut out, mut gestures, mut refused) = (0, 0, 0, 0, 0, 0, 0);
     let mut end = "turn limit".to_string();
     let mut task_ms = 0;
-    'run: for _ in 0..turns {
-        if let Err(e) = brain.send(&msg, look.take().as_deref()) {
+    'run: for turn_idx in 1..=turns {
+        let sent_pic = look.take();
+        let sent_crop = look_crop.take();
+        let had_image = sent_pic.is_some();
+        let image_bytes = sent_pic.as_ref().map_or(0, Vec::len);
+        if let Err(e) = brain.send(&msg, sent_pic.as_deref()) {
             end = e;
             break;
         }
         msg = "RESULTS\n".to_string();
+        let mut turn_gestures: Vec<hc_brain::journal::TurnGesture> = Vec::new();
         let (mut prose, mut over) = (false, false);
         // Has every gesture of this reply visibly worked, the last one included?
         let (mut sent, mut sure, mut last_ok) = (0, true, false);
@@ -136,10 +143,66 @@ fn main() {
                     over = true;
                     break;
                 }
+                Ok(Action::Look) => {
+                    if blind {
+                        Outcome::Refused("blind mode: pictures disabled".into())
+                    } else {
+                        match desk.look() {
+                            Ok(p) => {
+                                let n = p.len();
+                                look = Some(p);
+                                look_crop = None;
+                                Outcome::Confirmed(format!("full canvas queued ({n} bytes)"))
+                            }
+                            Err(e) => Outcome::SuspectedNoop(e),
+                        }
+                    }
+                }
+                Ok(Action::LookDirty) => {
+                    if blind {
+                        Outcome::Refused("blind mode: pictures disabled".into())
+                    } else {
+                        match desk.look_dirty(8) {
+                            Ok(Some(c)) => {
+                                let n = c.png.len();
+                                let r = c.rect;
+                                look = Some(c.png);
+                                look_crop = Some([r.left, r.top, r.right, r.bottom]);
+                                Outcome::Confirmed(format!("dirty crop {:?} queued ({n} bytes)", [r.left, r.top, r.right, r.bottom]))
+                            }
+                            Ok(None) => match desk.look() {
+                                Ok(p) => {
+                                    let n = p.len();
+                                    look = Some(p);
+                                    look_crop = None;
+                                    Outcome::Confirmed(format!("no dirty tiles; full canvas queued ({n} bytes)"))
+                                }
+                                Err(e) => Outcome::SuspectedNoop(e),
+                            },
+                            Err(e) => Outcome::SuspectedNoop(e),
+                        }
+                    }
+                }
+                Ok(Action::LookRegion(x, y, w, h)) => {
+                    if blind {
+                        Outcome::Refused("blind mode: pictures disabled".into())
+                    } else {
+                        match desk.look_region(x, y, w, h) {
+                            Ok(p) => {
+                                let n = p.len();
+                                look = Some(p);
+                                look_crop = Some([x, y, x + w, y + h]);
+                                Outcome::Confirmed(format!("crop {x},{y} {w}x{h} queued ({n} bytes)"))
+                            }
+                            Err(e) => Outcome::SuspectedNoop(e),
+                        }
+                    }
+                }
                 Ok(a) => {
                     // A dialog may soon cover the canvas: take the picture first.
                     if !blind && desk.drawn && matches!(a, Action::Key(_)) {
                         look = desk.look().ok();
+                        look_crop = None;
                     }
                     select = matches!(&a, Action::Key(k) if k == "ctrl+a");
                     pause = matches!(a, Action::Wait(_));
@@ -155,6 +218,11 @@ fn main() {
             gestures += 1;
             guarded |= line.trim_start().starts_with("press") && o.detail().contains("already exists");
             let shown: String = line.chars().take(80).collect();
+            turn_gestures.push(hc_brain::journal::TurnGesture {
+                line: shown.clone(),
+                kind: o.kind().into(),
+                detail: o.detail().into(),
+            });
             if !quiet {
                 println!("{{\"gesture\":{},\"outcome\":\"{}\",\"detail\":{},\"at_ms\":{}}}", json_str(&shown), o.kind(), json_str(o.detail()), t0.elapsed().as_millis());
             }
@@ -181,6 +249,25 @@ fn main() {
                 fresh += r.fresh_in;
                 cached += r.cached_in;
                 out += r.out;
+                if let Some(j) = &journal {
+                    let rec = hc_brain::journal::TurnRecord {
+                        ts: hc_brain::journal::now_utc_iso8601(),
+                        turn: turn_idx,
+                        backend: backend.clone().unwrap_or_else(|| if model.starts_with("grok") { "grok".into() } else if model.starts_with("deepseek") { "deepseek".into() } else { "claude".into() }),
+                        model: if brain.model().is_empty() { model.clone() } else { brain.model().to_string() },
+                        model_ms: r.ms,
+                        fresh_in: r.fresh_in,
+                        cached_in: r.cached_in,
+                        out_tokens: r.out,
+                        gestures: std::mem::take(&mut turn_gestures),
+                        had_image,
+                        image_bytes,
+                        crop: sent_crop,
+                    };
+                    if let Err(e) = j.append(&rec) {
+                        eprintln!("[journal] write failed: {e}");
+                    }
+                }
                 if !quiet {
                     println!("{{\"model_ms\":{},\"in\":{},\"cached\":{},\"out\":{},\"says\":{}}}", r.ms, r.fresh_in, r.cached_in, r.out, json_str(&r.text));
                 }

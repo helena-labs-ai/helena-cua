@@ -103,6 +103,8 @@ pub struct Desk {
     pub enter_judge: Option<EnterJudge>,
     /// Cached Paint canvas `(hwnd, window_rect, canvas_rect, canvas_line)` to skip UIA walks between strokes.
     pub(crate) cached_canvas: Option<(isize, RECT, RECT, String)>,
+    /// MCP sessions: never adopt a window that was already open before this session (Notepad reuse, Outlook).
+    pub isolate_session: bool,
 }
 
 fn role_word(ct: i32) -> Option<&'static str> {
@@ -129,7 +131,7 @@ impl Desk {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Desk {
         let uia = Uia::new().expect("UI Automation");
-        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new(), eyes: hc_hands::eyes::DxgiEyes::new(), last_diff: None, enter_judge: None, cached_canvas: None }
+        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new(), eyes: hc_hands::eyes::DxgiEyes::new(), last_diff: None, enter_judge: None, cached_canvas: None, isolate_session: false }
     }
 
     /// The front window, if it is ours or a dialog of ours.
@@ -323,3 +325,25 @@ impl Desk {
     }
 }
 
+/// Whether `open` may take over a window that already exists on the desktop.
+/// Normal runs (`hc_run`, benches) may reuse the user's Notepad or join an open Outlook.
+/// An isolated MCP session may only do so when that window is already one of its own.
+pub fn may_adopt_existing(isolate_session: bool, already_ours: bool) -> bool {
+    !isolate_session || already_ours
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::may_adopt_existing;
+
+    #[test]
+    fn isolated_session_never_adopts_a_foreign_existing_window() {
+        // MCP session, pre-existing Notepad/Outlook that this session did not open: refused.
+        assert!(!may_adopt_existing(true, false));
+        // MCP session, window already opened by this session: reuse allowed.
+        assert!(may_adopt_existing(true, true));
+        // Normal hc_run / bench runs keep their existing reuse behaviour.
+        assert!(may_adopt_existing(false, false));
+        assert!(may_adopt_existing(false, true));
+    }
+}

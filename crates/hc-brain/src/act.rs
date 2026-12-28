@@ -1,7 +1,7 @@
 
 //! Windows half, hands: each gesture passes the guard, is sent, then its effect is read back.
 
-use crate::desk::{class, now, paints, short, windows_of, Desk, OWN_ESC};
+use crate::desk::{class, may_adopt_existing, now, paints, short, windows_of, Desk, OWN_ESC};
 use crate::{diff, is_fill_tool, is_save_button, may_enter_with_judge, may_press, may_save, outlook_allows, Action, App, Place};
 use hc_hands::{mouse, parse_chord, shell, win::*, Outcome};
 use hc_uia::{check_typed, decide, win::{describe, find_window}, Element, Key, Role, TypeCheck, Verdict};
@@ -76,6 +76,10 @@ impl Desk {
                 if raw == 0 {
                     return Outcome::Refused("Outlook is not open".into());
                 }
+                let ours = self.mine.iter().any(|m| m.0 == raw);
+                if !may_adopt_existing(self.isolate_session, ours) {
+                    return Outcome::Refused("an existing Outlook window belongs to the user, not this session".into());
+                }
             }
             App::Explorer => {
                 let old = explorers();
@@ -94,6 +98,14 @@ impl Desk {
                     raw != 0
                 };
                 let any_notepad = || windows_of("Notepad").into_iter().next().map(|h| HWND(h as *mut _));
+                // Isolated MCP session: never adopt (or send Ctrl+N to) a Notepad the user already had open.
+                if self.isolate_session {
+                    let existing = windows_of("Notepad");
+                    let all_ours = existing.iter().all(|w| self.mine.iter().any(|m| m.0 == *w));
+                    if !existing.is_empty() && !may_adopt_existing(self.isolate_session, all_ours) {
+                        return Outcome::Refused("an existing Notepad window belongs to the user, not this session".into());
+                    }
+                }
                 // Reuse an existing Notepad window if open; otherwise launch Notepad once.
                 if any_notepad().is_none() {
                     start("notepad");

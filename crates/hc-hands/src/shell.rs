@@ -18,7 +18,7 @@ pub fn explorer_windows() -> Vec<(isize, String)> {
             let Ok(d) = list.Item(&i.into()) else { continue };
             let Ok(b) = d.cast::<IWebBrowser2>() else { continue };
             let Ok(h) = b.HWND() else { continue };
-            out.push((h.0 as isize, b.LocationURL().map(|u| u.to_string()).unwrap_or_default()));
+            out.push((h.0, b.LocationURL().map(|u| u.to_string()).unwrap_or_default()));
         }
     }
     out

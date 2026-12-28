@@ -34,6 +34,7 @@ pub fn plan(outer: f64) -> Vec<Stroke> {
 }
 
 /// Pixels of a picture, 4 bytes each: blue, green, red, alpha.
+#[derive(Clone)]
 pub struct Picture {
     pub w: usize,
     pub h: usize,

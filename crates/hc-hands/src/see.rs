@@ -10,9 +10,9 @@ pub fn capture(h: HWND, r: RECT) -> Result<Picture, String> {
     if !(8..=8000).contains(&w) || !(8..=8000).contains(&hh) {
         return Err(format!("nothing to look at ({w}x{hh})"));
     }
-    // 9x9 points: a window lying over the canvas must not end up in the picture.
-    for i in 0..81 {
-        let (x, y) = (r.left + 1 + (w - 3) * (i % 9) / 8, r.top + 1 + (hh - 3) * (i / 9) / 8);
+    // 3x3 points (corners, edge midpoints, center): fast occlusion guard against overlapping windows.
+    for i in 0..9 {
+        let (x, y) = (r.left + 1 + (w - 3) * (i % 3) / 2, r.top + 1 + (hh - 3) * (i / 3) / 2);
         if !owns(h, x, y) {
             return Err(format!("something covers the canvas at {x},{y}"));
         }

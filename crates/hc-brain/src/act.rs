@@ -1,7 +1,8 @@
+
 //! Windows half, hands: each gesture passes the guard, is sent, then its effect is read back.
 
 use crate::desk::{class, now, paints, short, windows_of, Desk, OWN_ESC};
-use crate::{diff, is_fill_tool, is_save_button, may_enter, may_press, may_save, outlook_allows, Action, App, Place};
+use crate::{diff, is_fill_tool, is_save_button, may_enter_with_judge, may_press, may_save, outlook_allows, Action, App, Place};
 use hc_hands::{mouse, parse_chord, shell, win::*, Outcome};
 use hc_uia::{check_typed, decide, win::{describe, find_window}, Element, Key, Role, TypeCheck, Verdict};
 use std::path::Path;
@@ -46,6 +47,8 @@ impl Desk {
             }
             Action::Type(t) => self.type_in(h, t, replace),
             Action::Press(n) => self.press(h, *n),
+            Action::Focus(n) => self.focus_node(h, *n),
+            Action::Value(n, t) => self.set_value_node(h, *n, t),
             Action::Move(n, to) if app == App::Outlook => self.move_mail(h, *n, to),
             Action::Move(..) => Outcome::Refused("move is only for Outlook".into()),
             Action::Stroke(p) => self.stroke(h, app, p),
@@ -83,29 +86,37 @@ impl Desk {
                 });
             }
             App::Notepad => {
-                let mut find = || {
+                let mut find_untitled = || {
                     raw = ["Sans titre", "Untitled"].iter()
                         .filter_map(|p| find_window(p))
                         .find(|(_, t)| t.contains("Bloc-notes") || t.contains("Notepad"))
                         .map_or(0, |(h, _)| h.0 as isize);
                     raw != 0
                 };
-                // Not running yet, it may restore an old file: a second launch adds an untitled tab.
-                start("notepad");
-                // Such a window, there for 700 ms without an untitled tab, will not get one by itself.
-                let mut restored: Option<Instant> = None;
-                wait_until(MS(4000), || {
-                    if find() {
-                        return true;
-                    }
-                    if find_window("Bloc-notes").or_else(|| find_window("Notepad")).is_some_and(|(h, _)| class(h) == "Notepad") {
-                        return restored.get_or_insert_with(Instant::now).elapsed() >= MS(700);
-                    }
-                    false
-                });
-                if !find() {
+                let any_notepad = || windows_of("Notepad").into_iter().next().map(|h| HWND(h as *mut _));
+                // Reuse an existing Notepad window if open; otherwise launch Notepad once.
+                if any_notepad().is_none() {
                     start("notepad");
-                    wait_until(MS(6000), &mut find);
+                    // A restored session without an untitled tab for 700 ms will not open one by itself.
+                    let mut restored: Option<Instant> = None;
+                    wait_until(MS(4000), || {
+                        if find_untitled() {
+                            return true;
+                        }
+                        if any_notepad().is_some() {
+                            return restored.get_or_insert_with(Instant::now).elapsed() >= MS(700);
+                        }
+                        false
+                    });
+                }
+                if !find_untitled() {
+                    // Open a new untitled tab in the existing window via Ctrl+N instead of spawning a second instance.
+                    if let Some(h) = any_notepad() {
+                        if bring_front(h) {
+                            chord(&parse_chord("ctrl+n").expect("ctrl+n parses"));
+                            wait_until(MS(6000), &mut find_untitled);
+                        }
+                    }
                 }
             }
         }
@@ -140,6 +151,7 @@ impl Desk {
         if !ready {
             return Outcome::Refused("the new window is not empty or not ready".into());
         }
+        self.cached_canvas = None;
         self.mine.push((raw, app));
         Outcome::Confirmed(format!("new window {:?}", title(h)))
     }
@@ -166,7 +178,30 @@ impl Desk {
         match k {
             "enter" => {
                 let name = if place == Place::Dialog { self.file_name(h) } else { None };
-                let r = may_enter(focus.as_ref(), place, name.as_deref(), |v| Path::new(v).is_dir(), |v| Path::new(v).exists());
+                let assessment = if matches!(decide(Key::Enter, focus.as_ref()), Verdict::Judge(_)) {
+                    if let Some(judge) = self.enter_judge.as_ref() {
+                        let mut wr = RECT::default();
+                        let frame_png: Option<Vec<u8>> = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut wr).is_ok() }
+                            .then(|| hc_hands::see::capture(h, wr).ok())
+                            .flatten()
+                            .and_then(|p| crate::pic::png(p.w, p.h, &p.bgra).ok());
+                        let win_title = title(h);
+                        let ctx = crate::judge::EnterContext { focus: focus.as_ref(), place, window_title: &win_title };
+                        judge(&ctx, frame_png.as_deref())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let r = may_enter_with_judge(
+                    focus.as_ref(),
+                    place,
+                    name.as_deref(),
+                    assessment.as_ref(),
+                    |v| Path::new(v).is_dir(),
+                    |v| Path::new(v).exists(),
+                );
                 if let Err(why) = r {
                     return Outcome::Refused(why);
                 }
@@ -223,7 +258,7 @@ impl Desk {
             (0..all.Length().ok()?)
                 .filter_map(|i| all.GetElement(i).ok())
                 .filter(|e| e.CurrentControlType().is_ok_and(|c| c == UIA_EditControlTypeId))
-                .find(|e| e.CurrentAutomationId().is_ok_and(|s| s.to_string() == "1001"))
+                .find(|e| e.CurrentAutomationId().is_ok_and(|s| s == "1001"))
                 .and_then(|e| describe(&e).value)
         }
     }
@@ -385,6 +420,7 @@ impl Desk {
             }
         }
         let old: Vec<String> = nodes.iter().map(|x| x.line.clone()).collect();
+        self.cached_canvas = None;
         if !activate(&node.el) {
             return Outcome::SuspectedNoop(format!("{}: cannot be activated", node.line));
         }
@@ -402,15 +438,74 @@ impl Desk {
         }
     }
 
+    fn focus_node(&mut self, h: HWND, id: usize) -> Outcome {
+        let Some(key) = id.checked_sub(1).and_then(|i| self.keys.get(i)).cloned() else {
+            return Outcome::Refused(format!("unknown element #{id}"));
+        };
+        let Some(node) = self.nodes(h).into_iter().find(|n| n.key == key) else {
+            return Outcome::Refused(format!("#{id} is no longer on screen"));
+        };
+        let el = describe(&node.el);
+        if el.is_password {
+            return Outcome::Refused("password field".into());
+        }
+        let ok = unsafe { node.el.SetFocus().is_ok() };
+        if !ok {
+            return Outcome::SuspectedNoop(format!("{}: cannot be focused", node.line));
+        }
+        let matched = wait_until(MS(600), || {
+            self.uia.focused().is_some_and(|f| f.role == el.role && f.name == el.name && f.automation_id == el.automation_id)
+        });
+        if matched {
+            Outcome::Confirmed(format!("focused {}", node.line))
+        } else {
+            Outcome::SuspectedNoop(format!("{}: focus did not move there", node.line))
+        }
+    }
+
+    fn set_value_node(&mut self, h: HWND, id: usize, text: &str) -> Outcome {
+        let Some(key) = id.checked_sub(1).and_then(|i| self.keys.get(i)).cloned() else {
+            return Outcome::Refused(format!("unknown element #{id}"));
+        };
+        let Some(node) = self.nodes(h).into_iter().find(|n| n.key == key) else {
+            return Outcome::Refused(format!("#{id} is no longer on screen"));
+        };
+        let el = describe(&node.el);
+        if !el.role.is_text_input() || el.read_only || el.is_password {
+            return Outcome::Refused(format!("{}: not a writable text field", node.line));
+        }
+        // Windows file dialogs (#32770) frequently ignore UIA ValuePattern::SetValue; type with keyboard directly.
+        let in_file_dialog = class(h) == "#32770" || el.automation_id == "1001";
+        if !in_file_dialog {
+            let uia_ok = unsafe {
+                node.el
+                    .GetCurrentPattern(UIA_ValuePatternId)
+                    .and_then(|p| p.cast::<IUIAutomationValuePattern>())
+                    .is_ok_and(|vp| vp.SetValue(&windows::core::BSTR::from(text)).is_ok())
+            };
+            if uia_ok && describe(&node.el).value.as_deref() == Some(text) {
+                return Outcome::Confirmed(format!("value set on {}: {:?}", node.line, short(text, 120)));
+            }
+        }
+        // Fallback: focus the field, select all, and type via SendInput with read-back verification.
+        let _ = unsafe { node.el.SetFocus() };
+        let _ = wait_until(MS(400), || self.writable(h));
+        if !self.writable(h) {
+            return Outcome::SuspectedNoop(format!("{}: could not focus field for keyboard fallback", node.line));
+        }
+        chord(&parse_chord("ctrl+a").expect("ctrl+a"));
+        std::thread::sleep(MS(40));
+        self.type_in(h, text, true)
+    }
+
     fn stroke(&mut self, h: HWND, app: App, pts: &[(f64, f64)]) -> Outcome {
         if app != App::Paint || class(h) != "MSPaintApp" {
             return Outcome::Refused("the mouse is only for the Paint canvas".into());
         }
-        let Some(node) = self.nodes(h).into_iter().find(|n| n.key == "canvas") else {
+        let Some((r, canvas_line)) = self.canvas_cached(h) else {
             return Outcome::Refused("canvas not found".into());
         };
-        let r = node.rect;
-        if pts.len() > 1 && is_fill_tool(&node.line) {
+        if pts.len() > 1 && is_fill_tool(&canvas_line) {
             return Outcome::Refused("the fill tool is active, it cannot draw a line: press the pencil or a brush first".into());
         }
         let (w, hh) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
@@ -419,12 +514,24 @@ impl Desk {
         }
         let px: Vec<(i32, i32)> =
             pts.iter().map(|&(x, y)| (r.left + x.round() as i32, r.top + y.round() as i32)).collect();
+        let win_rect = hc_tiles::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        self.eyes.drain(win_rect);
+        let before = hc_hands::see::capture(h, r).ok();
         let t = Instant::now();
         let res = mouse::drag(h, &px);
         self.mouse_ms += t.elapsed().as_millis();
         self.drawn = true;
         match res {
-            Ok(()) => Outcome::Unverifiable(format!("{} points sent to the canvas", px.len())),
+            Ok(()) => {
+                std::thread::sleep(MS(60));
+                let dxgi_diff = self.eyes.poll_window(win_rect, 40).ok();
+                let dxgi_tiles = dxgi_diff.as_ref().map(|d| d.changed_tiles);
+                if let Some(d) = dxgi_diff {
+                    self.last_diff = Some(d);
+                }
+                let after = hc_hands::see::capture(h, r).ok();
+                hc_hands::eyes::grade_stroke(px.len(), before.as_ref(), after.as_ref(), dxgi_tiles)
+            }
             Err(why) => Outcome::Refused(why),
         }
     }
@@ -445,3 +552,4 @@ pub(crate) fn activate(e: &IUIAutomationElement) -> bool {
         }
     }
 }
+

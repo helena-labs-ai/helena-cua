@@ -1,3 +1,4 @@
+
 //! Windows half, eyes: what the model sees, through UI Automation, without a screenshot.
 //! Only windows opened during this run, or dialogs they own, are ever described.
 
@@ -72,6 +73,8 @@ pub(crate) struct Node {
     pub rect: RECT,
 }
 
+pub type EnterJudge = Box<dyn Fn(&crate::judge::EnterContext<'_>, Option<&[u8]>) -> Option<crate::RiskAssessment>>;
+
 pub struct Desk {
     pub uia: Uia,
     /// Windows opened during this run.
@@ -92,6 +95,14 @@ pub struct Desk {
     ids: HashMap<String, usize>,
     pub(crate) keys: Vec<String>,
     seen: HashMap<isize, Vec<String>>,
+    /// DXGI dirty-rect watcher (with automatic GDI fallback) backed by `hc-tiles`.
+    pub eyes: hc_hands::eyes::DxgiEyes,
+    /// Most recent 32 px tile diff observed by `eyes`.
+    pub last_diff: Option<hc_hands::eyes::FrameDiff>,
+    /// Optional visual risk judge for ambiguous Enter presses (`Verdict::Judge`).
+    pub enter_judge: Option<EnterJudge>,
+    /// Cached Paint canvas `(hwnd, window_rect, canvas_rect, canvas_line)` to skip UIA walks between strokes.
+    pub(crate) cached_canvas: Option<(isize, RECT, RECT, String)>,
 }
 
 fn role_word(ct: i32) -> Option<&'static str> {
@@ -118,7 +129,7 @@ impl Desk {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Desk {
         let uia = Uia::new().expect("UI Automation");
-        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new() }
+        Desk { uia, mine: vec![], mouse_ms: 0, drawn: false, all_selected: false, slow_typing: false, moves_left: 0, skip_mail: vec![], seen_unread: HashSet::new(), ids: HashMap::new(), keys: vec![], seen: HashMap::new(), eyes: hc_hands::eyes::DxgiEyes::new(), last_diff: None, enter_judge: None, cached_canvas: None }
     }
 
     /// The front window, if it is ours or a dialog of ours.
@@ -203,8 +214,61 @@ impl Desk {
         out
     }
 
+    /// Return the Paint canvas rect and description line, reusing the cached entry while the
+    /// window handle and outer rect have not changed (invalidated on toolbar clicks / open / keys).
+    pub(crate) fn canvas_cached(&mut self, h: HWND) -> Option<(RECT, String)> {
+        let mut wr = RECT::default();
+        let got_wr = unsafe { GetWindowRect(h, &mut wr).is_ok() };
+        if got_wr {
+            if let Some((ch, cwr, cr, line)) = &self.cached_canvas {
+                if *ch == h.0 as isize && *cwr == wr {
+                    return Some((*cr, line.clone()));
+                }
+            }
+        }
+        let node = self.nodes(h).into_iter().find(|n| n.key == "canvas")?;
+        if got_wr {
+            self.cached_canvas = Some((h.0 as isize, wr, node.rect, node.line.clone()));
+        }
+        Some((node.rect, node.line))
+    }
+
     pub(crate) fn canvas(&mut self, h: HWND) -> Option<RECT> {
-        self.nodes(h).into_iter().find(|n| n.key == "canvas").map(|n| n.rect)
+        self.canvas_cached(h).map(|(r, _)| r)
+    }
+
+    /// On-demand cropped PNG of a sub-rectangle `(x, y, w, h)` of the Paint canvas.
+    pub fn look_region(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String> {
+        let (hwnd, app) = self.front().ok_or("the front window is not ours")?;
+        if app != App::Paint || class(hwnd) != "MSPaintApp" {
+            return Err("no canvas in front".into());
+        }
+        let r = self.canvas(hwnd).ok_or("canvas not found")?;
+        if self.drawn {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let (diff, p) = self.eyes.capture_if_changed(hwnd, r, self.drawn)?;
+        self.last_diff = Some(diff);
+        self.drawn = false;
+        crate::pic::png_crop(p.w, p.h, &p.bgra, hc_tiles::Rect { left: x, top: y, right: x + w, bottom: y + h })
+    }
+
+    /// Encode only the padded bounding box of the changed 32 px tiles on the Paint canvas.
+    /// Returns `Ok(None)` when nothing changed.
+    pub fn look_dirty(&mut self, pad: i32) -> Result<Option<crate::pic::CroppedPng>, String> {
+        let (hwnd, app) = self.front().ok_or("the front window is not ours")?;
+        if app != App::Paint || class(hwnd) != "MSPaintApp" {
+            return Err("no canvas in front".into());
+        }
+        let r = self.canvas(hwnd).ok_or("canvas not found")?;
+        if self.drawn {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let (diff, p) = self.eyes.capture_if_changed(hwnd, r, self.drawn)?;
+        let regions = diff.regions.clone();
+        self.last_diff = Some(diff);
+        self.drawn = false;
+        crate::pic::png_dirty(p.w, p.h, &p.bgra, &regions, pad)
     }
 
     /// The Paint canvas as a PNG, nothing around it. Only a Paint window opened during this run.
@@ -214,8 +278,11 @@ impl Desk {
             return Err("no canvas in front".into());
         }
         let r = self.canvas(h).ok_or("canvas not found")?;
-        std::thread::sleep(Duration::from_millis(120)); // let Paint show the last stroke
-        let p = hc_hands::see::capture(h, r)?;
+        if self.drawn {
+            std::thread::sleep(Duration::from_millis(120)); // let Paint show the last stroke
+        }
+        let (diff, p) = self.eyes.capture_if_changed(h, r, self.drawn)?;
+        self.last_diff = Some(diff);
         self.drawn = false;
         crate::pic::png(p.w, p.h, &p.bgra)
     }
@@ -255,3 +322,4 @@ impl Desk {
         s
     }
 }
+

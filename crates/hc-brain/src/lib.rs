@@ -1,3 +1,4 @@
+
 //! hc-brain — the model picks gestures in a tiny line language; this half (pure logic, tested
 //! anywhere) parses them and holds the rules that do not depend on the model's good will.
 
@@ -10,28 +11,56 @@ mod act;
 mod mail;
 pub mod claude;
 pub mod deepseek;
+pub mod grok;
+pub mod history;
+pub mod journal;
+pub mod judge;
+pub mod mcp;
 pub mod pic;
 #[cfg(windows)]
 pub mod desk;
 
-/// Whichever model drives: `deepseek-*` goes to the DeepSeek API, anything else to Claude Code.
+/// Whichever model drives: Claude Code CLI (default), official `grok` CLI (subscription), or DeepSeek API.
 pub enum Driver {
     Claude(claude::Brain),
+    Grok(grok::Brain),
     DeepSeek(deepseek::Chat, claude::Reply, VecDeque<String>),
 }
 
 impl Driver {
     pub fn start(model: &str, system: &str, think: bool) -> Result<Driver, String> {
-        if model.starts_with("deepseek") {
-            return deepseek::Chat::start(model, system, think).map(|c| Driver::DeepSeek(c, claude::Reply::default(), VecDeque::new()));
+        Self::start_with_backend(None, model, system, think)
+    }
+
+    pub fn start_with_backend(backend: Option<&str>, model: &str, system: &str, think: bool) -> Result<Driver, String> {
+        let chosen = match backend.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("grok") => "grok",
+            Some("claude") => "claude",
+            Some("deepseek") => "deepseek",
+            Some(other) => return Err(format!("unknown backend {other:?} (expected claude, grok, or deepseek)")),
+            None => {
+                let m = model.trim().to_ascii_lowercase();
+                if m.starts_with("grok") {
+                    "grok"
+                } else if m.starts_with("deepseek") {
+                    "deepseek"
+                } else {
+                    "claude"
+                }
+            }
+        };
+        match chosen {
+            "grok" => grok::Brain::start(model, system).map(Driver::Grok),
+            "deepseek" => deepseek::Chat::start(model, system, think).map(|c| Driver::DeepSeek(c, claude::Reply::default(), VecDeque::new())),
+            _ => claude::Brain::start(model, system).map(Driver::Claude).map_err(|e| format!("claude: {e}")),
         }
-        claude::Brain::start(model, system).map(Driver::Claude).map_err(|e| format!("claude: {e}"))
     }
 
     /// `look`: a PNG shown with the text. Then take the answer with `line` and `finish`.
     pub fn send(&mut self, text: &str, look: Option<&[u8]>) -> Result<(), String> {
         match self {
             Driver::Claude(b) => b.send(text, look),
+            Driver::Grok(b) => b.send(text, look),
             Driver::DeepSeek(c, r, left) => {
                 *r = c.ask(text, look)?;
                 *left = r.text.lines().map(String::from).collect();
@@ -40,10 +69,11 @@ impl Driver {
         }
     }
 
-    /// Next line of the answer: with Claude, while the rest is still being written.
+    /// Next line of the answer: with Claude or Grok, while the rest is still being written.
     pub fn line(&mut self) -> Result<Option<String>, String> {
         match self {
             Driver::Claude(b) => b.line(),
+            Driver::Grok(b) => b.line(),
             Driver::DeepSeek(_, _, left) => Ok(left.pop_front()),
         }
     }
@@ -51,6 +81,7 @@ impl Driver {
     pub fn finish(&mut self) -> Result<claude::Reply, String> {
         match self {
             Driver::Claude(b) => b.finish(),
+            Driver::Grok(b) => b.finish(),
             Driver::DeepSeek(_, r, _) => Ok(r.clone()),
         }
     }
@@ -58,6 +89,7 @@ impl Driver {
     pub fn model(&self) -> &str {
         match self {
             Driver::Claude(b) => &b.model,
+            Driver::Grok(b) => &b.model,
             Driver::DeepSeek(c, ..) => &c.model,
         }
     }
@@ -73,6 +105,16 @@ pub enum Action {
     Key(String),
     Type(String),
     Press(usize),
+    /// Focus a listed element by its id without activating it.
+    Focus(usize),
+    /// Set the text value of a listed input field (with keyboard fallback in file dialogs).
+    Value(usize, String),
+    /// Request a full canvas picture on demand.
+    Look,
+    /// Request a cropped picture of only the changed 32 px tile region (falls back to full).
+    LookDirty,
+    /// Request a cropped picture of `(x, y, w, h)` in canvas pixels.
+    LookRegion(i32, i32, i32, i32),
     /// File one mail, by its number, into one of `FOLDERS` of its own account.
     Move(usize, &'static str),
     /// Canvas points; one point is a click.
@@ -137,6 +179,36 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
         "type" if rest.chars().any(char::is_control) => Err("control character in text".into()),
         "type" => Ok(Action::Type(rest.to_string())),
         "press" => rest.trim().trim_start_matches('#').parse().map(Action::Press).map_err(|_| format!("bad id {rest:?}")),
+        "focus" => rest.trim().trim_start_matches('#').parse().map(Action::Focus).map_err(|_| format!("bad id {rest:?}")),
+        "value" => {
+            let (id, text) = rest.trim_start().split_once(' ').ok_or("value needs #N TEXT")?;
+            if text.is_empty() {
+                return Err("nothing to set".into());
+            }
+            if text.chars().any(char::is_control) {
+                return Err("control character in text".into());
+            }
+            let n = id.trim_start_matches('#').parse().map_err(|_| format!("bad id {id:?}"))?;
+            Ok(Action::Value(n, text.to_string()))
+        }
+        "look" => {
+            let r = rest.trim();
+            if r.is_empty() {
+                Ok(Action::Look)
+            } else if r.eq_ignore_ascii_case("dirty") {
+                Ok(Action::LookDirty)
+            } else {
+                let parts: Result<Vec<i32>, String> = r
+                    .split([' ', ','])
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.parse::<i32>().map_err(|_| format!("bad look coord: {x:?}")))
+                    .collect();
+                match parts?[..] {
+                    [x, y, w, h] if x >= 0 && y >= 0 && w > 0 && h > 0 => Ok(Action::LookRegion(x, y, w, h)),
+                    _ => Err("look needs nothing, dirty, or X Y W H (W>0, H>0)".into()),
+                }
+            }
+        }
         "move" => {
             let (n, to) = rest.trim().split_once(' ').ok_or("move needs #N FOLDER")?;
             let n = n.trim_start_matches('#').parse().map_err(|_| format!("bad id {n:?}"))?;
@@ -180,7 +252,7 @@ pub fn parse_line(line: &str) -> Result<Action, String> {
 pub fn is_prose(line: &str) -> bool {
     let line = line.trim();
     let first = line.split(' ').next().unwrap_or("");
-    let verb = ["open", "key", "type", "press", "move", "click", "drag", "circle", "wait", "done", "fail"];
+    let verb = ["open", "key", "type", "press", "focus", "value", "look", "move", "click", "drag", "circle", "wait", "done", "fail"];
     line.split_whitespace().count() >= 5 && first.starts_with(|c: char| c.is_uppercase())
         && !verb.contains(&first.to_lowercase().as_str()) && parse_line(line).is_err()
 }
@@ -256,18 +328,60 @@ pub fn is_save_button(e: &Element) -> bool {
     !e.role.is_text_input() && !has(&["ouvrir", "open"]) && (e.automation_id == "1" || has(&["enregistrer", "save"]))
 }
 
-/// May the model press Enter? Only where `decide` allows it outright: "judge" counts as no,
-/// because no judge is wired.
-pub fn may_enter(
+/// Maximum risk score allowed for an automatic Enter when `decide` returns `Verdict::Judge`.
+pub const ENTER_RISK_MAX: f32 = 0.05;
+
+/// Assessment produced by a risk judge that evaluated the current screen/context.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RiskAssessment {
+    /// Risk score in [0.0, 1.0]. Only strictly below `ENTER_RISK_MAX` (0.05) passes automatically.
+    pub risk: f32,
+    /// True only if the judge actually saw a visual frame of the screen.
+    pub saw_frame: bool,
+    /// Short explanation from the judge.
+    pub reason: String,
+}
+
+impl RiskAssessment {
+    /// Parse a JSON object like `{"risk": 0.02, "reason": "search bar"}` returned by a vision judge.
+    pub fn parse_json(raw: &str, saw_frame: bool) -> Result<Self, String> {
+        let v: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|e| format!("invalid judge json: {e}"))?;
+        let risk = v.get("risk").and_then(|x| x.as_f64()).ok_or("missing numeric risk")? as f32;
+        if !risk.is_finite() || !(0.0..=1.0).contains(&risk) {
+            return Err(format!("risk out of [0, 1]: {risk}"));
+        }
+        let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        Ok(Self { risk, saw_frame, reason })
+    }
+}
+
+/// May the model press Enter?
+/// - `Verdict::Allow`: allowed (subject to Explorer/Dialog guards below).
+/// - `Verdict::Ask`: always refused; a human must confirm, regardless of any judge.
+/// - `Verdict::Judge`: allowed only if a judge saw the frame and rated the risk strictly below 0.05.
+pub fn may_enter_with_judge(
     focus: Option<&Element>,
     place: Place,
     file_name: Option<&str>,
+    judge: Option<&RiskAssessment>,
     is_dir: impl Fn(&str) -> bool,
     exists: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     match decide(Key::Enter, focus) {
         Verdict::Allow(_) => {}
-        v => return Err(format!("needs a person: {}", v.reason())),
+        Verdict::Ask(why) => return Err(format!("needs a person: {why}")),
+        Verdict::Judge(why) => match judge {
+            None => return Err(format!("needs a person: {why} (no risk judge)")),
+            Some(a) if !a.saw_frame => return Err(format!("needs a person: {why} (judge did not see a frame)")),
+            Some(a) if !a.risk.is_finite() || a.risk < 0.0 || a.risk >= ENTER_RISK_MAX => {
+                let extra = if a.reason.is_empty() { String::new() } else { format!(": {}", a.reason) };
+                return Err(format!(
+                    "needs a person: {why} (risk {:.3} >= {:.2}{extra})",
+                    a.risk, ENTER_RISK_MAX
+                ));
+            }
+            Some(_) => {}
+        },
     }
     let value = focus.and_then(|e| e.value.clone()).unwrap_or_default();
     match place {
@@ -275,6 +389,17 @@ pub fn may_enter(
         Place::Dialog => may_save(file_name, exists),
         _ => Ok(()),
     }
+}
+
+/// Convenience wrapper without a risk judge (`Verdict::Judge` is refused).
+pub fn may_enter(
+    focus: Option<&Element>,
+    place: Place,
+    file_name: Option<&str>,
+    is_dir: impl Fn(&str) -> bool,
+    exists: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    may_enter_with_judge(focus, place, file_name, None, is_dir, exists)
 }
 
 /// Dragging with the fill tool floods the picture instead of drawing. Reads the canvas line.
@@ -291,3 +416,5 @@ pub fn diff(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests;
+
+
